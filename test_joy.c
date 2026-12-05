@@ -115,9 +115,20 @@ static void test_logic(void) {
 static void test_quotations(void) {
     assert(run_int("[1 2 +] i") == 3);
     assert(run_int("5 [dup *] i") == 25);
-    joy_value_t v = run_top("[1 2 +]");
+    
+    /* Inspect list structure while VM is alive */
+    joy_vm_t *vm = new_vm();
+    run_ok(vm, "[1 2 +]");
+    assert(joy_stack_depth(vm) == 1);
+    
+    joy_value_t v;
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
     assert(v.type == JOY_LIST);
+    assert(v.data.list != NULL);
     assert(v.data.list->head.type == JOY_INT);
+    assert(v.data.list->head.data.i == 1);
+    
+    joy_destroy(vm);
 }
 
 static void test_dip(void) {
@@ -334,6 +345,82 @@ static void test_io(void) {
     joy_destroy(vm);
 }
 
+static void test_type_conversion(void) {
+    joy_vm_t *vm;
+    
+    /* Character to integer */
+    vm = new_vm();
+    run_ok(vm, "'A' ord");
+    assert(top_int(vm) == 65);
+    joy_destroy(vm);
+    
+    vm = new_vm();
+    run_ok(vm, "'a' ord");
+    assert(top_int(vm) == 97);
+    joy_destroy(vm);
+    
+    vm = new_vm();
+    run_ok(vm, "'\\n' ord");
+    assert(top_int(vm) == 10);
+    joy_destroy(vm);
+    
+    /* Integer to character */
+    vm = new_vm();
+    run_ok(vm, "65 chr");
+    joy_value_t v;
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_CHAR);
+    assert(v.data.c == 'A');
+    joy_destroy(vm);
+    
+    /* Round-trip */
+    vm = new_vm();
+    run_ok(vm, "65 chr ord");
+    assert(top_int(vm) == 65);
+    joy_destroy(vm);
+}
+
+static void test_list_extras(void) {
+    /* concat */
+    joy_vm_t *vm = new_vm();
+    run_ok(vm, "[1 2 3] [4 5 6] concat");
+    joy_value_t v;
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->tail->tail->head.data.i == 4);
+    joy_destroy(vm);
+    
+    /* append */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] 4 append");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    joy_list_t *p = v.data.list;
+    assert(p->head.data.i == 1);
+    p = p->tail->tail->tail;
+    assert(p->head.data.i == 4);
+    joy_destroy(vm);
+    
+    /* length */
+    assert(run_int("[1 2 3 4 5] length") == 5);
+    assert(run_int("[] length") == 0);
+    
+    /* reverse */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] reverse");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.data.list->head.data.i == 3);
+    assert(v.data.list->tail->tail->head.data.i == 1);
+    joy_destroy(vm);
+    
+    /* at */
+    assert(run_int("[10 20 30 40] 0 at") == 10);
+    assert(run_int("[10 20 30 40] 2 at") == 30);
+    assert(run_int("[10 20 30 40] 3 at") == 40);
+}
+
+
 int main(void) {
     mm = jipc_mm_create_default();
     assert(mm != NULL);
@@ -359,7 +446,9 @@ int main(void) {
     RUN_TEST(test_binrec);
 
     RUN_TEST(test_io);
-    
+
+    RUN_TEST(test_list_extras);
+    RUN_TEST(test_type_conversion);
     printf("===============================\nAll tests passed!\n");
 
     jipc_mm_destroy(mm);

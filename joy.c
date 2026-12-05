@@ -363,17 +363,30 @@ static int parse_int(joy_parser_t *p, int64_t *out) {
 static int parse_char(joy_parser_t *p, char *out) {
     if (p->src[p->pos] != '\'') return 0;
     p->pos++;
+    
+    if (p->src[p->pos] == '\0') {
+        joy_error(p->vm, JOY_ERR_PARSE, "unclosed character literal");
+        return 0;
+    }
+    
     if (p->src[p->pos] == '\\') {
         p->pos++;
         switch (p->src[p->pos]) {
-            case 'n': *out = '\n'; break;
-            case 't': *out = '\t'; break;
+            case 'n':  *out = '\n'; break;
+            case 't':  *out = '\t'; break;
             case '\\': *out = '\\'; break;
             case '\'': *out = '\''; break;
-            default: *out = p->src[p->pos]; break;
+            case '0':  *out = '\0'; break;
+            default:   *out = p->src[p->pos]; break;
         }
     } else {
         *out = p->src[p->pos];
+    }
+    p->pos++;
+    
+    if (p->src[p->pos] != '\'') {
+        joy_error(p->vm, JOY_ERR_PARSE, "unclosed character literal");
+        return 0;
     }
     p->pos++;
     return 1;
@@ -796,6 +809,269 @@ static void prim_rest(joy_vm_t *vm) {
         return;
     }
     joy_push(vm, joy_make_list(v.data.list ? v.data.list->tail : NULL));
+}
+
+/* ============================================================
+ * List primitives
+ * ============================================================ */
+
+static void prim_concat(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (a.type != JOY_LIST || b.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "concat expects two lists");
+        return;
+    }
+    
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, a);
+    joy_root_push(vm, b);
+    
+    if (!a.data.list) {
+        joy_push(vm, b);
+    } else if (!b.data.list) {
+        joy_push(vm, a);
+    } else {
+        joy_list_t *result = joy_list_cons(vm, a.data.list->head, NULL);
+        if (!result) {
+            joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+            joy_root_release(vm, f);
+            return;
+        }
+        
+        joy_list_t *tail = result;
+        for (joy_list_t *p = a.data.list->tail; p; p = p->tail) {
+            tail->tail = joy_list_cons(vm, p->head, NULL);
+            if (!tail->tail) {
+                joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+                joy_root_release(vm, f);
+                return;
+            }
+            tail = tail->tail;
+        }
+        tail->tail = b.data.list;
+        
+        joy_push(vm, joy_make_list(result));
+    }
+    
+    joy_root_release(vm, f);
+}
+
+static void prim_append(joy_vm_t *vm) {
+    joy_value_t elem = joy_pop(vm);
+    joy_value_t list_v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (list_v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "append expects list");
+        return;
+    }
+    
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, list_v);
+    joy_root_push(vm, elem);
+    
+    if (!list_v.data.list) {
+        joy_push(vm, joy_make_list(joy_list_cons(vm, elem, NULL)));
+    } else {
+        joy_list_t *result = joy_list_cons(vm, list_v.data.list->head, NULL);
+        if (!result) {
+            joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+            joy_root_release(vm, f);
+            return;
+        }
+        
+        joy_list_t *tail = result;
+        for (joy_list_t *p = list_v.data.list->tail; p; p = p->tail) {
+            tail->tail = joy_list_cons(vm, p->head, NULL);
+            if (!tail->tail) {
+                joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+                joy_root_release(vm, f);
+                return;
+            }
+            tail = tail->tail;
+        }
+        tail->tail = joy_list_cons(vm, elem, NULL);
+        
+        joy_push(vm, joy_make_list(result));
+    }
+    
+    joy_root_release(vm, f);
+}
+
+static void prim_length(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "length expects list");
+        return;
+    }
+    
+    int64_t count = 0;
+    for (joy_list_t *p = v.data.list; p; p = p->tail) {
+        count++;
+    }
+    joy_push(vm, joy_make_int(count));
+}
+
+static void prim_reverse(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "reverse expects list");
+        return;
+    }
+    
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, v);
+    
+    joy_list_t *result = NULL;
+    for (joy_list_t *p = v.data.list; p; p = p->tail) {
+        result = joy_list_cons(vm, p->head, result);
+        if (!result) {
+            joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+            joy_root_release(vm, f);
+            return;
+        }
+    }
+    
+    joy_push(vm, joy_make_list(result));
+    joy_root_release(vm, f);
+}
+
+static void prim_at(joy_vm_t *vm) {
+    joy_value_t idx_v = joy_pop(vm);
+    joy_value_t list_v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (list_v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "at expects list");
+        return;
+    }
+    if (idx_v.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "at expects integer index");
+        return;
+    }
+    
+    int64_t idx = idx_v.data.i;
+    if (idx < 0) {
+        joy_error(vm, JOY_ERR_ARG, "at: negative index");
+        return;
+    }
+    
+    joy_list_t *p = list_v.data.list;
+    for (int64_t i = 0; i < idx && p; i++) {
+        p = p->tail;
+    }
+    
+    if (!p) {
+        joy_error(vm, JOY_ERR_ARG, "at: index out of bounds");
+        return;
+    }
+    
+    joy_push(vm, p->head);
+}
+
+/* ============================================================
+ * Type inspection and conversion
+ * ============================================================ */
+
+static void prim_type(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    const char *type_name;
+    switch (v.type) {
+        case JOY_INT:       type_name = "integer"; break;
+        case JOY_CHAR:      type_name = "character"; break;
+        case JOY_STRING:    type_name = "string"; break;
+        case JOY_SYMBOL:    type_name = "symbol"; break;
+        case JOY_BOOLEAN:   type_name = "boolean"; break;
+        case JOY_LIST:      type_name = "list"; break;
+        case JOY_PRIMITIVE: type_name = "primitive"; break;
+        default:            type_name = "unknown"; break;
+    }
+    
+    joy_push(vm, joy_make_string(vm, type_name));
+}
+
+static void prim_string(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    char buf[256];
+    switch (v.type) {
+        case JOY_INT:
+            snprintf(buf, sizeof(buf), "%" PRId64, v.data.i);
+            joy_push(vm, joy_make_string(vm, buf));
+            break;
+        case JOY_CHAR:
+            buf[0] = v.data.c;
+            buf[1] = '\0';
+            joy_push(vm, joy_make_string(vm, buf));
+            break;
+        case JOY_STRING:
+            joy_push(vm, v);  // already a string
+            break;
+        case JOY_BOOLEAN:
+            joy_push(vm, joy_make_string(vm, v.data.b ? "true" : "false"));
+            break;
+        default:
+            joy_error(vm, JOY_ERR_TYPE, "string: cannot convert this type");
+            break;
+    }
+}
+
+static void prim_integer(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (v.type == JOY_INT) {
+        joy_push(vm, v);
+    } else if (v.type == JOY_STRING) {
+        char *endptr;
+        int64_t i = strtoll(v.data.s, &endptr, 10);
+        if (*endptr != '\0') {
+            joy_error(vm, JOY_ERR_ARG, "integer: invalid string");
+            return;
+        }
+        joy_push(vm, joy_make_int(i));
+    } else if (v.type == JOY_CHAR) {
+        joy_push(vm, joy_make_int((int64_t)v.data.c));
+    } else {
+        joy_error(vm, JOY_ERR_TYPE, "integer: cannot convert this type");
+    }
+}
+
+static void prim_ord(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (v.type != JOY_CHAR) {
+        joy_error(vm, JOY_ERR_TYPE, "ord expects character");
+        return;
+    }
+    joy_push(vm, joy_make_int((int64_t)(unsigned char)v.data.c));
+}
+
+static void prim_chr(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    
+    if (v.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "chr expects integer");
+        return;
+    }
+    
+    if (v.data.i < 0 || v.data.i > 255) {
+        joy_error(vm, JOY_ERR_ARG, "chr: value out of range");
+        return;
+    }
+    
+    joy_push(vm, joy_make_char((char)v.data.i));
 }
 
 static void prim_cons(joy_vm_t *vm) {
@@ -1313,6 +1589,16 @@ joy_vm_t *joy_create(jipc_mm_t *mm) {
     joy_register_primitive(vm, "rest", prim_rest);
     joy_register_primitive(vm, "cons", prim_cons);
     
+    joy_register_primitive(vm, "concat", prim_concat);
+    joy_register_primitive(vm, "append", prim_append);
+    joy_register_primitive(vm, "length", prim_length);
+    joy_register_primitive(vm, "reverse", prim_reverse);
+    joy_register_primitive(vm, "at", prim_at);
+    joy_register_primitive(vm, "type", prim_type);
+    joy_register_primitive(vm, "string", prim_string);
+    joy_register_primitive(vm, "integer", prim_integer);
+    joy_register_primitive(vm, "ord", prim_ord);
+    joy_register_primitive(vm, "chr", prim_chr);
     joy_register_primitive(vm, "uncons", prim_uncons);
     joy_register_primitive(vm, "id", prim_id);
     

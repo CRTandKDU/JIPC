@@ -2,5 +2,5 @@
 #+AUTHOR: jmc
 #+DATE: <2026-12-05 sam.>
 
-* JOY in plain C (co-produced with Qwen 3.7)
-[[https://www.complang.tuwien.ac.at/anton/euroforth/ef01/thomas01a.pdf][JOY a concatenative, functional programming language.]]
+** JOY in plain C (co-produced with Qwen 3.7)
+[[https://www.complang.tuwien.ac.at/anton/euroforth/ef01/thomas01a.pdf][JOY is a concatenative, functional programming language.]]
