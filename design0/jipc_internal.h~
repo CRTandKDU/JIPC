@@ -1,0 +1,22 @@
+#ifndef JIPC_INTERNAL_H
+#define JIPC_INTERNAL_H
+
+#include "jipc.h"
+
+/* 
+ * Internal VM structure. 
+ * Exposed here for unit testing and the VM's own implementation.
+ * External embedders should ONLY include jipc.h.
+ */
+struct jipc_vm {
+    jipc_mm_t* mm;
+    int64_t* stack;
+    size_t stack_size;
+    size_t sp;             /* Stack pointer */
+    const int64_t* code;
+    size_t code_length;
+    size_t pc;             /* Program counter */
+    int running;
+};
+
+#endif /* JIPC_INTERNAL_H */

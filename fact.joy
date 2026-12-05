@@ -1,0 +1,15 @@
+# This is a comment
+DEFINE prodlist == [null] [pop 1] [uncons] [*] linrec ;
+
+# This is a comment
+DEFINE square == dup * ;  # Inline comment
+
+# Factorial using linear recursion
+# [0 =] tests if n is zero
+# [pop 1] replaces zero with one (base case: 0! = 1)
+# [dup 1 - swap] produces (n-1) n for recursion
+# [*] multiplies the recursive result by n
+DEFINE factorial == [0 =] [pop 1] [dup 1 - swap] [*] linrec ;
+
+# Test it
+5 factorial puts

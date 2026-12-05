@@ -1,0 +1,1275 @@
+#include "joy_internal.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+/* ============================================================
+ * Memory management (via injected MM)
+ * ============================================================ */
+void *joy_alloc(joy_vm_t *vm, size_t size) {
+    return vm->mm->vtable->alloc(vm->mm, size);
+}
+
+void joy_free(joy_vm_t *vm, void *ptr) {
+    if (vm->mm->vtable->free) vm->mm->vtable->free(vm->mm, ptr);
+}
+
+/* ============================================================
+ * Shadow root stack (protects values held only in C locals)
+ * ============================================================ */
+size_t joy_root_frame(joy_vm_t *vm) { return vm->root_count; }
+
+static int roots_grow(joy_vm_t *vm) {
+    size_t ncap = vm->root_cap ? vm->root_cap * 2 : 64;
+    if (ncap <= vm->root_cap) return 0;
+    if (ncap > SIZE_MAX / sizeof(joy_value_t)) return 0;
+
+    joy_value_t *nr = vm->mm->vtable->alloc(vm->mm, sizeof(joy_value_t) * ncap);
+    if (!nr) return 0;
+    if (vm->root_count)
+        memcpy(nr, vm->roots, sizeof(joy_value_t) * vm->root_count);
+    if (vm->roots && vm->mm->vtable->free)
+        vm->mm->vtable->free(vm->mm, vm->roots);
+    vm->roots    = nr;
+    vm->root_cap = ncap;
+    return 1;
+}
+
+size_t joy_root_push(joy_vm_t *vm, joy_value_t v) {
+    if (vm->root_count == vm->root_cap && !roots_grow(vm)) {
+        joy_error(vm, JOY_ERR_NOMEM, "root stack out of memory");
+        return (size_t)-1;
+    }
+    vm->roots[vm->root_count] = v;
+    return vm->root_count++;
+}
+
+void joy_root_set(joy_vm_t *vm, size_t idx, joy_value_t v) {
+    if (idx < vm->root_count) vm->roots[idx] = v;
+}
+
+void joy_root_release(joy_vm_t *vm, size_t frame) {
+    if (frame <= vm->root_count) vm->root_count = frame;
+}
+
+/* ============================================================
+ * Phase 4: Object tracking for GC
+ * ============================================================ */
+size_t joy_gc_live_objects(const joy_vm_t *vm) {
+    return vm ? vm->object_count : 0;
+}
+
+size_t joy_gc_total_allocated(const joy_vm_t *vm) {
+    return vm ? vm->object_count : 0;
+}
+
+void joy_gc_register_object(joy_vm_t *vm, joy_obj_type_t type, void *ptr) {
+    joy_object_t *obj = vm->mm->vtable->alloc(vm->mm, sizeof(joy_object_t));
+    if (!obj) return;
+    obj->type = type;
+    obj->marked = 0;
+    obj->ptr = ptr;
+    obj->next = vm->objects;
+    vm->objects = obj;
+    vm->object_count++;
+    
+    if (vm->object_count > JOY_GC_THRESHOLD) {
+        joy_gc_collect(vm);
+    }
+}
+
+void joy_gc_collect(joy_vm_t *vm) {
+    joy_gc_mark(vm);
+    joy_gc_sweep(vm);
+}
+
+static void mark_value(joy_vm_t *vm, joy_value_t *v) {
+    switch (v->type) {
+        case JOY_STRING:
+            if (v->data.s) {
+                for (joy_object_t *o = vm->objects; o; o = o->next) {
+                    if (o->type == JOY_OBJ_STRING && o->ptr == v->data.s) {
+                        o->marked = 1;
+                        break;
+                    }
+                }
+            }
+            break;
+        case JOY_LIST:
+            if (v->data.list) {
+                for (joy_object_t *o = vm->objects; o; o = o->next) {
+                    if (o->type == JOY_OBJ_LIST && o->ptr == v->data.list) {
+                        if (!o->marked) {
+                            o->marked = 1;
+                            joy_list_t *list = v->data.list;
+                            mark_value(vm, &list->head);
+                            if (list->tail) {
+                                joy_value_t tail_v = { JOY_LIST, { .list = list->tail } };
+                                mark_value(vm, &tail_v);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            break;
+        default:
+            break;
+    }
+}
+
+void joy_gc_mark(joy_vm_t *vm) {
+  /* Shadow roots: values held in C locals by running primitives */
+    for (size_t i = 0; i < vm->root_count; i++) {
+        mark_value(vm, &vm->roots[i]);
+    }
+
+    /* Mark stack */
+    for (size_t i = 0; i < vm->sp; i++) {
+        mark_value(vm, &vm->stack[i]);
+    }
+    
+    /* Mark dictionary */
+    for (size_t i = 0; i < JOY_DICT_BUCKETS; i++) {
+        for (joy_dict_entry_t *e = vm->dict[i]; e; e = e->next) {
+            for (joy_object_t *o = vm->objects; o; o = o->next) {
+                if (o->type == JOY_OBJ_DICT_ENTRY && o->ptr == e) {
+                    o->marked = 1;
+                    break;
+                }
+            }
+            mark_value(vm, &e->def);
+        }
+    }
+    
+    /* Mark symbols */
+    for (size_t i = 0; i < vm->symbol_count; i++) {
+        if (vm->symbols[i].name) {
+            for (joy_object_t *o = vm->objects; o; o = o->next) {
+                if (o->type == JOY_OBJ_SYMBOL && o->ptr == vm->symbols[i].name) {
+                    o->marked = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void joy_gc_sweep(joy_vm_t *vm) {
+    joy_object_t **obj_ptr = &vm->objects;
+    while (*obj_ptr) {
+        if (!(*obj_ptr)->marked) {
+            joy_object_t *unreached = *obj_ptr;
+            *obj_ptr = unreached->next;
+            
+            switch (unreached->type) {
+                case JOY_OBJ_LIST:
+                    vm->mm->vtable->free(vm->mm, unreached->ptr);
+                    break;
+                case JOY_OBJ_STRING:
+                    vm->mm->vtable->free(vm->mm, unreached->ptr);
+                    break;
+                case JOY_OBJ_SYMBOL:
+                    /* Don't free symbols - they're in the symbols array */
+                    break;
+                case JOY_OBJ_DICT_ENTRY:
+                    vm->mm->vtable->free(vm->mm, unreached->ptr);
+                    break;
+            }
+            
+            vm->mm->vtable->free(vm->mm, unreached);
+            vm->object_count--;
+        } else {
+            (*obj_ptr)->marked = 0;
+            obj_ptr = &(*obj_ptr)->next;
+        }
+    }
+}
+
+/* ============================================================
+ * Error handling
+ * ============================================================ */
+void joy_error(joy_vm_t *vm, joy_status_t code, const char *msg) {
+    if (vm->last_error == JOY_OK) {
+        vm->last_error = code;
+        vm->error_msg = msg;
+    }
+}
+
+/* ============================================================
+ * Symbol table
+ * ============================================================ */
+int joy_intern(joy_vm_t *vm, const char *name) {
+    for (size_t i = 0; i < vm->symbol_count; i++) {
+        if (strcmp(vm->symbols[i].name, name) == 0) return vm->symbols[i].id;
+    }
+    if (vm->symbol_count >= JOY_MAX_SYMBOLS) return -1;
+    size_t len = strlen(name) + 1;
+    char *copy = joy_alloc(vm, len);
+    if (!copy) return -1;
+    memcpy(copy, name, len);
+    int id = (int)vm->symbol_count;
+    vm->symbols[id].name = copy;
+    vm->symbols[id].id = id;
+    vm->symbol_count++;
+    joy_gc_register_object(vm, JOY_OBJ_SYMBOL, copy);
+    return id;
+}
+
+const char *joy_symbol_name(const joy_vm_t *vm, int sym) {
+    if (sym < 0 || sym >= (int)vm->symbol_count) return "?";
+    return vm->symbols[sym].name;
+}
+
+/* ============================================================
+ * Value constructors
+ * ============================================================ */
+joy_value_t joy_make_int(int64_t i) {
+    joy_value_t v = { JOY_INT, { .i = i } };
+    return v;
+}
+
+joy_value_t joy_make_char(char c) {
+    joy_value_t v = { JOY_CHAR, { .c = c } };
+    return v;
+}
+
+joy_value_t joy_make_string(joy_vm_t *vm, const char *s) {
+    size_t len = strlen(s) + 1;
+    char *copy = joy_alloc(vm, len);
+    if (!copy) return joy_make_int(0);
+    memcpy(copy, s, len);
+    joy_gc_register_object(vm, JOY_OBJ_STRING, copy);
+    joy_value_t v = { JOY_STRING, { .s = copy } };
+    return v;
+}
+
+joy_value_t joy_make_symbol(int sym) {
+    joy_value_t v = { JOY_SYMBOL, { .sym = sym } };
+    return v;
+}
+
+joy_value_t joy_make_bool(int b) {
+    joy_value_t v = { JOY_BOOLEAN, { .b = b ? 1 : 0 } };
+    return v;
+}
+
+joy_value_t joy_make_list(joy_list_t *list) {
+    joy_value_t v = { JOY_LIST, { .list = list } };
+    return v;
+}
+
+joy_value_t joy_make_prim(joy_prim_fn fn) {
+    joy_value_t v = { JOY_PRIMITIVE, { .prim = fn } };
+    return v;
+}
+
+/* ============================================================
+ * List operations
+ * ============================================================ */
+joy_list_t *joy_list_cons(joy_vm_t *vm, joy_value_t head, joy_list_t *tail) {
+    joy_list_t *cell = joy_alloc(vm, sizeof(joy_list_t));
+    if (!cell) return NULL;
+    cell->head = head;
+    cell->tail = tail;
+    joy_gc_register_object(vm, JOY_OBJ_LIST, cell);
+    return cell;
+}
+
+/* ============================================================
+ * Stack operations
+ * ============================================================ */
+void joy_push(joy_vm_t *vm, joy_value_t v) {
+    if (vm->sp >= vm->stack_size) {
+        joy_error(vm, JOY_ERR_STACK_OVERFLOW, "stack overflow");
+        return;
+    }
+    vm->stack[vm->sp++] = v;
+}
+
+joy_value_t joy_pop(joy_vm_t *vm) {
+    if (vm->sp == 0) {
+        joy_error(vm, JOY_ERR_STACK_UNDERFLOW, "stack underflow");
+        return joy_make_int(0);
+    }
+    return vm->stack[--vm->sp];
+}
+
+/* ============================================================
+ * Dictionary
+ * ============================================================ */
+void joy_dict_define(joy_vm_t *vm, int sym, joy_value_t def) {
+    size_t bucket = (size_t)sym % JOY_DICT_BUCKETS;
+    joy_dict_entry_t *entry = joy_alloc(vm, sizeof(joy_dict_entry_t));
+    if (!entry) return;
+    entry->sym = sym;
+    entry->def = def;
+    entry->next = vm->dict[bucket];
+    vm->dict[bucket] = entry;
+    joy_gc_register_object(vm, JOY_OBJ_DICT_ENTRY, entry);
+}
+
+joy_value_t *joy_dict_lookup(joy_vm_t *vm, int sym) {
+    size_t bucket = (size_t)sym % JOY_DICT_BUCKETS;
+    for (joy_dict_entry_t *e = vm->dict[bucket]; e; e = e->next) {
+        if (e->sym == sym) return &e->def;
+    }
+    return NULL;
+}
+
+/* ============================================================
+ * Parser
+ * ============================================================ */
+typedef struct {
+    joy_vm_t *vm;
+    const char *src;
+    size_t pos;
+} joy_parser_t;
+
+static void skip_ws(joy_parser_t *p) {
+    while (p->src[p->pos]) {
+        char c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            p->pos++;
+        } else if (c == '#') {
+            while (p->src[p->pos] && p->src[p->pos] != '\n') p->pos++;
+        } else {
+            break;
+        }
+    }
+}
+
+static int parse_int(joy_parser_t *p, int64_t *out) {
+    size_t start = p->pos;
+    if (p->src[p->pos] == '-') p->pos++;
+    if (p->src[p->pos] < '0' || p->src[p->pos] > '9') {
+        p->pos = start;
+        return 0;
+    }
+    while (p->src[p->pos] >= '0' && p->src[p->pos] <= '9') p->pos++;
+    char buf[64];
+    size_t len = p->pos - start;
+    if (len >= sizeof(buf)) {
+        p->pos = start;
+        return 0;
+    }
+    memcpy(buf, &p->src[start], len);
+    buf[len] = 0;
+    *out = strtoll(buf, NULL, 10);
+    return 1;
+}
+
+static int parse_char(joy_parser_t *p, char *out) {
+    if (p->src[p->pos] != '\'') return 0;
+    p->pos++;
+    if (p->src[p->pos] == '\\') {
+        p->pos++;
+        switch (p->src[p->pos]) {
+            case 'n': *out = '\n'; break;
+            case 't': *out = '\t'; break;
+            case '\\': *out = '\\'; break;
+            case '\'': *out = '\''; break;
+            default: *out = p->src[p->pos]; break;
+        }
+    } else {
+        *out = p->src[p->pos];
+    }
+    p->pos++;
+    return 1;
+}
+
+static int parse_string(joy_parser_t *p, char **out) {
+    if (p->src[p->pos] != '"') return 0;
+    p->pos++;
+    size_t start = p->pos;
+    while (p->src[p->pos] && p->src[p->pos] != '"') {
+        if (p->src[p->pos] == '\\') p->pos++;
+        p->pos++;
+    }
+    size_t len = p->pos - start;
+    char *buf = joy_alloc(p->vm, len + 1);
+    if (!buf) return 0;
+    size_t j = 0;
+    for (size_t i = start; i < p->pos; i++) {
+        if (p->src[i] == '\\' && i + 1 < p->pos) {
+            i++;
+            switch (p->src[i]) {
+                case 'n': buf[j++] = '\n'; break;
+                case 't': buf[j++] = '\t'; break;
+                case '\\': buf[j++] = '\\'; break;
+                case '"': buf[j++] = '"'; break;
+                default: buf[j++] = p->src[i]; break;
+            }
+        } else {
+            buf[j++] = p->src[i];
+        }
+    }
+    buf[j] = 0;
+    p->pos++;
+    *out = buf;
+    return 1;
+}
+
+static joy_list_t *parse_quotation(joy_parser_t *p);
+
+static joy_value_t parse_value(joy_parser_t *p) {
+    skip_ws(p);
+    if (!p->src[p->pos]) return joy_make_int(0);
+    
+    if (p->src[p->pos] == '[') {
+        return joy_make_list(parse_quotation(p));
+    }
+    
+    int64_t i;
+    if (parse_int(p, &i)) return joy_make_int(i);
+    
+    char c;
+    if (parse_char(p, &c)) return joy_make_char(c);
+    
+    char *s;
+    if (parse_string(p, &s)) {
+        joy_value_t v = { JOY_STRING, { .s = s } };
+        return v;
+    }
+    
+    size_t start = p->pos;
+    while (p->src[p->pos] && p->src[p->pos] != ' ' && p->src[p->pos] != '\t' &&
+           p->src[p->pos] != '\n' && p->src[p->pos] != '\r' &&
+           p->src[p->pos] != '[' && p->src[p->pos] != ']' &&
+           p->src[p->pos] != ';') {
+        /* Stop on '=' only if followed by another '=' (i.e., '==') */
+        if (p->src[p->pos] == '=' && p->src[p->pos + 1] == '=') break;
+        p->pos++;
+    }
+    size_t len = p->pos - start;
+    if (len == 0) {
+        joy_error(p->vm, JOY_ERR_PARSE, "unexpected character");
+        return joy_make_int(0);
+    }
+    char buf[256];
+    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    memcpy(buf, &p->src[start], len);
+    buf[len] = 0;
+    
+    /* Check for boolean literals */
+    if (strcmp(buf, "true") == 0) return joy_make_bool(1);
+    if (strcmp(buf, "false") == 0) return joy_make_bool(0);
+    
+    int sym = joy_intern(p->vm, buf);
+    return joy_make_symbol(sym);
+}
+
+static joy_list_t *parse_quotation(joy_parser_t *p) {
+    if (p->src[p->pos] != '[') {
+        joy_error(p->vm, JOY_ERR_PARSE, "expected '['");
+        return NULL;
+    }
+    p->pos++;
+    joy_list_t *list = NULL;
+    joy_list_t **tail = &list;
+    while (1) {
+        skip_ws(p);
+        if (!p->src[p->pos]) {
+            joy_error(p->vm, JOY_ERR_PARSE, "unclosed quotation");
+            return list;
+        }
+        if (p->src[p->pos] == ']') {
+            p->pos++;
+            break;
+        }
+        joy_value_t v = parse_value(p);
+        if (p->vm->last_error != JOY_OK) return list;
+        *tail = joy_list_cons(p->vm, v, NULL);
+        if (!*tail) {
+            joy_error(p->vm, JOY_ERR_NOMEM, "out of memory");
+            return list;
+        }
+        tail = &(*tail)->tail;
+    }
+    return list;
+}
+
+typedef struct {
+    int is_def;
+    int sym;
+    joy_list_t *body;
+} joy_form_t;
+
+/* Parse an unbracketed sequence of values up to ';' or end of input.
+ * Used for definition bodies:  DEFINE square == dup * ;             */
+static joy_list_t *parse_body(joy_parser_t *p)
+{
+    joy_list_t *list = NULL;
+    joy_list_t **tail = &list;
+
+    while (1) {
+        skip_ws(p);
+        if (!p->src[p->pos]) break;
+        if (p->src[p->pos] == ';') { p->pos++; break; }
+
+        joy_value_t v = parse_value(p);
+        if (p->vm->last_error != JOY_OK) return list;
+
+        *tail = joy_list_cons(p->vm, v, NULL);
+        if (!*tail) {
+            joy_error(p->vm, JOY_ERR_NOMEM, "out of memory");
+            return list;
+        }
+        tail = &(*tail)->tail;
+    }
+    return list;
+}
+
+static joy_form_t parse_form(joy_parser_t *p)
+{
+    joy_form_t form = { 0, -1, NULL };
+    joy_list_t *list = NULL;
+    joy_list_t **tail = &list;
+
+    while (1) {
+        skip_ws(p);
+        if (!p->src[p->pos]) break;
+
+        if (p->src[p->pos] == '=' && p->src[p->pos + 1] == '=') {
+            /* The name being defined is the LAST symbol before '=='.
+             * Accept either   name == ...   or   DEFINE name == ...   */
+            size_t n = 0;
+            joy_list_t *last = NULL;
+            for (joy_list_t *q = list; q; q = q->tail) { last = q; n++; }
+
+            if (!last || last->head.type != JOY_SYMBOL) {
+                joy_error(p->vm, JOY_ERR_PARSE, "expected symbol before '=='");
+                return form;
+            }
+            if (n > 2 ||
+                (n == 2 && (list->head.type != JOY_SYMBOL ||
+                            strcmp(joy_symbol_name(p->vm, list->head.data.sym),
+                                   "DEFINE") != 0))) {
+                joy_error(p->vm, JOY_ERR_PARSE, "malformed definition header");
+                return form;
+            }
+
+            form.is_def = 1;
+            form.sym    = last->head.data.sym;
+            p->pos += 2;
+            form.body = parse_body(p);
+            return form;
+        }
+
+        if (p->src[p->pos] == ';') { p->pos++; break; }
+
+        joy_value_t v = parse_value(p);
+        if (p->vm->last_error != JOY_OK) return form;
+
+        *tail = joy_list_cons(p->vm, v, NULL);
+        if (!*tail) {
+            joy_error(p->vm, JOY_ERR_NOMEM, "out of memory");
+            return form;
+        }
+        tail = &(*tail)->tail;
+    }
+
+    form.body = list;
+    return form;
+}
+
+
+/* ============================================================
+ * Executor
+ * ============================================================ */
+void joy_exec_list(joy_vm_t *vm, joy_list_t *list) {
+    for (joy_list_t *p = list; p; p = p->tail) {
+        if (vm->last_error != JOY_OK) return;
+        joy_value_t v = p->head;
+        switch (v.type) {
+            case JOY_PRIMITIVE:
+                v.data.prim(vm);
+                break;
+            case JOY_SYMBOL: {
+                joy_value_t *def = joy_dict_lookup(vm, v.data.sym);
+                if (!def) {
+                    joy_error(vm, JOY_ERR_UNDEFINED, joy_symbol_name(vm, v.data.sym));
+                    return;
+                }
+                if (def->type == JOY_LIST) {
+                    joy_exec_list(vm, def->data.list);
+                } else if (def->type == JOY_PRIMITIVE) {
+                    def->data.prim(vm);
+                } else {
+                    joy_push(vm, *def);
+                }
+                break;
+            }
+            default:
+                joy_push(vm, v);
+                break;
+        }
+    }
+}
+
+joy_status_t joy_execute_list(joy_vm_t *vm, joy_list_t *program) {
+    vm->last_error = JOY_OK;
+    vm->error_msg = NULL;
+    joy_exec_list(vm, program);
+    return vm->last_error;
+}
+
+joy_status_t joy_execute_string(joy_vm_t *vm, const char *src) {
+    joy_parser_t parser = { vm, src, 0 };
+    vm->last_error = JOY_OK;
+    vm->error_msg = NULL;
+    
+    while (1) {
+        skip_ws(&parser);
+        if (!parser.src[parser.pos]) break;
+        if (vm->last_error != JOY_OK) return vm->last_error;
+        
+        joy_form_t form = parse_form(&parser);
+        if (vm->last_error != JOY_OK) return vm->last_error;
+        
+        if (form.is_def) {
+            joy_dict_define(vm, form.sym, joy_make_list(form.body));
+        } else if (form.body) {
+            joy_exec_list(vm, form.body);
+        }
+    }
+    return vm->last_error;
+}
+
+/* ============================================================
+ * Primitives
+ * ============================================================ */
+static void prim_dup(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    joy_push(vm, v);
+    joy_push(vm, v);
+}
+
+static void prim_swap(joy_vm_t *vm) {
+    joy_value_t a = joy_pop(vm);
+    joy_value_t b = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    joy_push(vm, a);
+    joy_push(vm, b);
+}
+
+static void prim_drop(joy_vm_t *vm) {
+    joy_pop(vm);
+}
+
+static void prim_add(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_INT || b.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "+ expects integers");
+        return;
+    }
+    joy_push(vm, joy_make_int(a.data.i + b.data.i));
+}
+
+static void prim_sub(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_INT || b.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "- expects integers");
+        return;
+    }
+    joy_push(vm, joy_make_int(a.data.i - b.data.i));
+}
+
+static void prim_mul(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_INT || b.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "* expects integers");
+        return;
+    }
+    joy_push(vm, joy_make_int(a.data.i * b.data.i));
+}
+
+static void prim_div(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_INT || b.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "div expects integers");
+        return;
+    }
+    if (b.data.i == 0) {
+        joy_error(vm, JOY_ERR_DIVZERO, "division by zero");
+        return;
+    }
+    joy_push(vm, joy_make_int(a.data.i / b.data.i));
+}
+
+static void prim_eq(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    int result = 0;
+    if (a.type == b.type) {
+        switch (a.type) {
+            case JOY_INT: result = a.data.i == b.data.i; break;
+            case JOY_CHAR: result = a.data.c == b.data.c; break;
+            case JOY_BOOLEAN: result = a.data.b == b.data.b; break;
+            case JOY_SYMBOL: result = a.data.sym == b.data.sym; break;
+            default: break;
+        }
+    }
+    joy_push(vm, joy_make_bool(result));
+}
+
+static void prim_lt(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_INT || b.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "< expects integers");
+        return;
+    }
+    joy_push(vm, joy_make_bool(a.data.i < b.data.i));
+}
+
+static void prim_gt(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_INT || b.type != JOY_INT) {
+        joy_error(vm, JOY_ERR_TYPE, "> expects integers");
+        return;
+    }
+    joy_push(vm, joy_make_bool(a.data.i > b.data.i));
+}
+
+static void prim_not(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (v.type != JOY_BOOLEAN) {
+        joy_error(vm, JOY_ERR_TYPE, "not expects boolean");
+        return;
+    }
+    joy_push(vm, joy_make_bool(!v.data.b));
+}
+
+static void prim_and(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_BOOLEAN || b.type != JOY_BOOLEAN) {
+        joy_error(vm, JOY_ERR_TYPE, "and expects booleans");
+        return;
+    }
+    joy_push(vm, joy_make_bool(a.data.b && b.data.b));
+}
+
+static void prim_or(joy_vm_t *vm) {
+    joy_value_t b = joy_pop(vm);
+    joy_value_t a = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (a.type != JOY_BOOLEAN || b.type != JOY_BOOLEAN) {
+        joy_error(vm, JOY_ERR_TYPE, "or expects booleans");
+        return;
+    }
+    joy_push(vm, joy_make_bool(a.data.b || b.data.b));
+}
+
+static void prim_first(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (v.type != JOY_LIST || !v.data.list) {
+        joy_error(vm, JOY_ERR_TYPE, "first expects non-empty list");
+        return;
+    }
+    joy_push(vm, v.data.list->head);
+}
+
+static void prim_rest(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "rest expects list");
+        return;
+    }
+    joy_push(vm, joy_make_list(v.data.list ? v.data.list->tail : NULL));
+}
+
+static void prim_cons(joy_vm_t *vm) {
+    joy_value_t list_v = joy_pop(vm);
+    joy_value_t elem = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (list_v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "cons expects list");
+        return;
+    }
+    joy_push(vm, joy_make_list(joy_list_cons(vm, elem, list_v.data.list)));
+}
+
+static void prim_uncons(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "uncons expects list");
+        return;
+    }
+    joy_list_t *list = v.data.list;
+    if (!list) {
+        joy_error(vm, JOY_ERR_TYPE, "uncons on empty list");
+        return;
+    }
+    joy_push(vm, joy_make_list(list->tail));
+    joy_push(vm, list->head);
+}
+
+static void prim_null(joy_vm_t *vm) {
+    joy_value_t v = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (v.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "null expects list");
+        return;
+    }
+    joy_push(vm, joy_make_bool(v.data.list == NULL));
+}
+
+/* ============================================================
+ * Combinators
+ * ============================================================ */
+/* ============================================================
+ * Combinators (all GC-rooted)
+ * ============================================================ */
+
+static void prim_id(joy_vm_t *vm) { (void)vm; }
+
+static void prim_i(joy_vm_t *vm) {
+    joy_value_t q = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (q.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "i expects quotation"); return; }
+
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    joy_exec_list(vm, q.data.list);
+    joy_root_release(vm, f);
+}
+
+static void prim_dip(joy_vm_t *vm) {
+    joy_value_t q = joy_pop(vm);
+    joy_value_t x = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (q.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "dip expects quotation"); return; }
+
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    joy_root_push(vm, x);
+    joy_exec_list(vm, q.data.list);
+    if (vm->last_error == JOY_OK) joy_push(vm, x);
+    joy_root_release(vm, f);
+}
+
+static void prim_times(joy_vm_t *vm) {
+    joy_value_t q = joy_pop(vm);
+    joy_value_t n = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (q.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "times expects quotation"); return; }
+    if (n.type != JOY_INT)  { joy_error(vm, JOY_ERR_TYPE, "times expects integer");   return; }
+
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    for (int64_t i = 0; i < n.data.i && vm->last_error == JOY_OK; i++)
+        joy_exec_list(vm, q.data.list);
+    joy_root_release(vm, f);
+}
+
+static void prim_ifte(joy_vm_t *vm) {
+    joy_value_t eq = joy_pop(vm);
+    joy_value_t tq = joy_pop(vm);
+    joy_value_t bq = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (bq.type != JOY_LIST || tq.type != JOY_LIST || eq.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "ifte expects three quotations");
+        return;
+    }
+
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, bq); joy_root_push(vm, tq); joy_root_push(vm, eq);
+
+    joy_exec_list(vm, bq.data.list);
+    if (vm->last_error == JOY_OK) {
+        joy_value_t c = joy_pop(vm);
+        if (vm->last_error == JOY_OK) {
+            if (c.type != JOY_BOOLEAN)
+                joy_error(vm, JOY_ERR_TYPE, "ifte condition must yield boolean");
+            else
+                joy_exec_list(vm, c.data.b ? tq.data.list : eq.data.list);
+        }
+    }
+    joy_root_release(vm, f);
+}
+
+static void prim_map(joy_vm_t *vm) {
+    joy_value_t q  = joy_pop(vm);
+    joy_value_t lv = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (q.type  != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map expects quotation"); return; }
+    if (lv.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map expects list");      return; }
+
+    size_t f  = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    joy_root_push(vm, lv);
+    joy_list_t *result = NULL;
+    size_t rslot = joy_root_push(vm, joy_make_list(NULL));
+    joy_list_t **tail = &result;
+
+    for (joy_list_t *p = lv.data.list; p && vm->last_error == JOY_OK; p = p->tail) {
+        joy_push(vm, p->head);
+        joy_exec_list(vm, q.data.list);
+        if (vm->last_error != JOY_OK) break;
+        joy_value_t v = joy_pop(vm);
+        if (vm->last_error != JOY_OK) break;
+        *tail = joy_list_cons(vm, v, NULL);
+        if (!*tail) { joy_error(vm, JOY_ERR_NOMEM, "out of memory"); break; }
+        tail = &(*tail)->tail;
+        joy_root_set(vm, rslot, joy_make_list(result));
+    }
+    if (vm->last_error == JOY_OK) joy_push(vm, joy_make_list(result));
+    joy_root_release(vm, f);
+}
+
+/* [list] [init] [op] fold */
+static void prim_fold(joy_vm_t *vm) {
+    joy_value_t q    = joy_pop(vm);
+    joy_value_t init = joy_pop(vm);
+    joy_value_t lv   = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (q.type  != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "fold expects quotation"); return; }
+    if (lv.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "fold expects list");      return; }
+
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    joy_root_push(vm, lv);
+    size_t aslot = joy_root_push(vm, init);
+
+    joy_value_t acc = init;
+    for (joy_list_t *p = lv.data.list; p && vm->last_error == JOY_OK; p = p->tail) {
+        joy_push(vm, acc);
+        joy_push(vm, p->head);
+        joy_exec_list(vm, q.data.list);
+        if (vm->last_error != JOY_OK) break;
+        acc = joy_pop(vm);
+        joy_root_set(vm, aslot, acc);
+    }
+    if (vm->last_error == JOY_OK) joy_push(vm, acc);
+    joy_root_release(vm, f);
+}
+
+static void prim_filter(joy_vm_t *vm) {
+    joy_value_t q  = joy_pop(vm);
+    joy_value_t lv = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (q.type  != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "filter expects quotation"); return; }
+    if (lv.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "filter expects list");      return; }
+
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    joy_root_push(vm, lv);
+    joy_list_t *result = NULL;
+    size_t rslot = joy_root_push(vm, joy_make_list(NULL));
+    joy_list_t **tail = &result;
+
+    for (joy_list_t *p = lv.data.list; p && vm->last_error == JOY_OK; p = p->tail) {
+        joy_push(vm, p->head);
+        joy_exec_list(vm, q.data.list);
+        if (vm->last_error != JOY_OK) break;
+        joy_value_t c = joy_pop(vm);
+        if (vm->last_error != JOY_OK) break;
+        if (c.type != JOY_BOOLEAN) {
+            joy_error(vm, JOY_ERR_TYPE, "filter predicate must yield boolean");
+            break;
+        }
+        if (c.data.b) {
+            *tail = joy_list_cons(vm, p->head, NULL);
+            if (!*tail) { joy_error(vm, JOY_ERR_NOMEM, "out of memory"); break; }
+            tail = &(*tail)->tail;
+            joy_root_set(vm, rslot, joy_make_list(result));
+        }
+    }
+    if (vm->last_error == JOY_OK) joy_push(vm, joy_make_list(result));
+    joy_root_release(vm, f);
+}
+
+/* ---- linear recursion -------------------------------------
+ * X [B] [T] [R1] [R2] linrec
+ *   B is run on X and consumes it; X is then restored.
+ *   true  -> T on X
+ *   false -> R1 on X yields Y Z (Z on top);
+ *            recurse on Y, then push Z and run R2.
+ * ---------------------------------------------------------- */
+static void linrec_run(joy_vm_t *vm, joy_value_t B, joy_value_t T,
+                       joy_value_t R1, joy_value_t R2)
+{
+    if (vm->last_error != JOY_OK) return;
+    if (vm->rec_depth >= JOY_MAX_REC_DEPTH) {
+        joy_error(vm, JOY_ERR_STACK_OVERFLOW, "linrec recursion too deep");
+        return;
+    }
+    if (vm->sp == 0) {
+        joy_error(vm, JOY_ERR_STACK_UNDERFLOW, "linrec needs a value");
+        return;
+    }
+
+    joy_value_t x = vm->stack[vm->sp - 1];   /* peek; B consumes it */
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, B); joy_root_push(vm, T);
+    joy_root_push(vm, R1); joy_root_push(vm, R2);
+    joy_root_push(vm, x);
+    if (vm->last_error != JOY_OK) { joy_root_release(vm, f); return; }
+
+    vm->rec_depth++;
+
+    joy_exec_list(vm, B.data.list);
+    if (vm->last_error != JOY_OK) goto done;
+
+    joy_value_t cond = joy_pop(vm);
+    if (vm->last_error != JOY_OK) goto done;
+    if (cond.type != JOY_BOOLEAN) {
+        joy_error(vm, JOY_ERR_TYPE, "linrec test must yield boolean");
+        goto done;
+    }
+
+    joy_push(vm, x);                        /* restore the aggregate */
+    if (vm->last_error != JOY_OK) goto done;
+
+    if (cond.data.b) {
+        joy_exec_list(vm, T.data.list);
+    } else {
+        joy_exec_list(vm, R1.data.list);    /* X -> Y Z */
+        if (vm->last_error != JOY_OK) goto done;
+
+        joy_value_t z = joy_pop(vm);
+        if (vm->last_error != JOY_OK) goto done;
+
+        size_t f2 = joy_root_frame(vm);
+        joy_root_push(vm, z);
+        linrec_run(vm, B, T, R1, R2);       /* recurse on Y */
+        if (vm->last_error == JOY_OK) {
+            joy_push(vm, z);
+            joy_exec_list(vm, R2.data.list);
+        }
+        joy_root_release(vm, f2);
+    }
+
+done:
+    vm->rec_depth--;
+    joy_root_release(vm, f);
+}
+
+static void prim_linrec(joy_vm_t *vm) {
+    joy_value_t R2 = joy_pop(vm);
+    joy_value_t R1 = joy_pop(vm);
+    joy_value_t T  = joy_pop(vm);
+    joy_value_t B  = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (B.type != JOY_LIST || T.type != JOY_LIST ||
+        R1.type != JOY_LIST || R2.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "linrec expects four quotations");
+        return;
+    }
+    linrec_run(vm, B, T, R1, R2);
+}
+
+/* ---- binary recursion -------------------------------------
+ * X [B] [T] [R1] [R2] binrec
+ *   R1 on X yields Y Z; recurse on Y then on Z; R2 combines.
+ * ---------------------------------------------------------- */
+static void binrec_run(joy_vm_t *vm, joy_value_t B, joy_value_t T,
+                       joy_value_t R1, joy_value_t R2)
+{
+    if (vm->last_error != JOY_OK) return;
+    if (vm->rec_depth >= JOY_MAX_REC_DEPTH) {
+        joy_error(vm, JOY_ERR_STACK_OVERFLOW, "binrec recursion too deep");
+        return;
+    }
+    if (vm->sp == 0) {
+        joy_error(vm, JOY_ERR_STACK_UNDERFLOW, "binrec needs a value");
+        return;
+    }
+
+    joy_value_t x = vm->stack[vm->sp - 1];
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, B); joy_root_push(vm, T);
+    joy_root_push(vm, R1); joy_root_push(vm, R2);
+    joy_root_push(vm, x);
+    if (vm->last_error != JOY_OK) { joy_root_release(vm, f); return; }
+
+    vm->rec_depth++;
+
+    joy_exec_list(vm, B.data.list);
+    if (vm->last_error != JOY_OK) goto done;
+
+    joy_value_t cond = joy_pop(vm);
+    if (vm->last_error != JOY_OK) goto done;
+    if (cond.type != JOY_BOOLEAN) {
+        joy_error(vm, JOY_ERR_TYPE, "binrec test must yield boolean");
+        goto done;
+    }
+
+    joy_push(vm, x);
+    if (vm->last_error != JOY_OK) goto done;
+
+    if (cond.data.b) {
+        joy_exec_list(vm, T.data.list);
+    } else {
+        joy_exec_list(vm, R1.data.list);    /* X -> Y Z */
+        if (vm->last_error != JOY_OK) goto done;
+
+        joy_value_t z = joy_pop(vm);
+        joy_value_t y = joy_pop(vm);
+        if (vm->last_error != JOY_OK) goto done;
+
+        size_t f2 = joy_root_frame(vm);
+        joy_root_push(vm, y); joy_root_push(vm, z);
+
+        joy_push(vm, y);
+        binrec_run(vm, B, T, R1, R2);
+        if (vm->last_error == JOY_OK) {
+            joy_push(vm, z);
+            binrec_run(vm, B, T, R1, R2);
+        }
+        if (vm->last_error == JOY_OK)
+            joy_exec_list(vm, R2.data.list);
+
+        joy_root_release(vm, f2);
+    }
+
+done:
+    vm->rec_depth--;
+    joy_root_release(vm, f);
+}
+
+static void prim_binrec(joy_vm_t *vm) {
+    joy_value_t R2 = joy_pop(vm);
+    joy_value_t R1 = joy_pop(vm);
+    joy_value_t T  = joy_pop(vm);
+    joy_value_t B  = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
+    if (B.type != JOY_LIST || T.type != JOY_LIST ||
+        R1.type != JOY_LIST || R2.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "binrec expects four quotations");
+        return;
+    }
+    binrec_run(vm, B, T, R1, R2);
+}
+
+
+/* ============================================================
+ * Lifecycle
+ * ============================================================ */
+joy_vm_t *joy_create(jipc_mm_t *mm) {
+    if (!mm || !mm->vtable || !mm->vtable->alloc) return NULL;
+    joy_vm_t *vm = mm->vtable->alloc(mm, sizeof(joy_vm_t));
+    if (!vm) return NULL;
+    memset(vm, 0, sizeof(joy_vm_t));
+    vm->mm = mm;
+    vm->stack_size = JOY_STACK_SIZE;
+    vm->stack = mm->vtable->alloc(mm, sizeof(joy_value_t) * vm->stack_size);
+    if (!vm->stack) {
+        mm->vtable->free(mm, vm);
+        return NULL;
+    }
+    
+    joy_register_primitive(vm, "dup", prim_dup);
+    joy_register_primitive(vm, "swap", prim_swap);
+    joy_register_primitive(vm, "drop", prim_drop);
+    joy_register_primitive(vm, "pop", prim_drop);  // Add this line
+    joy_register_primitive(vm, "+", prim_add);
+    joy_register_primitive(vm, "-", prim_sub);
+    joy_register_primitive(vm, "*", prim_mul);
+    joy_register_primitive(vm, "div", prim_div);
+    joy_register_primitive(vm, "=", prim_eq);
+    joy_register_primitive(vm, "<", prim_lt);
+    joy_register_primitive(vm, ">", prim_gt);
+    joy_register_primitive(vm, "not", prim_not);
+    joy_register_primitive(vm, "and", prim_and);
+    joy_register_primitive(vm, "or", prim_or);
+    joy_register_primitive(vm, "first", prim_first);
+    joy_register_primitive(vm, "rest", prim_rest);
+    joy_register_primitive(vm, "cons", prim_cons);
+    
+    joy_register_primitive(vm, "uncons", prim_uncons);
+    joy_register_primitive(vm, "id", prim_id);
+    
+    joy_register_primitive(vm, "null", prim_null);
+    joy_register_primitive(vm, "i", prim_i);
+    joy_register_primitive(vm, "dip", prim_dip);
+    joy_register_primitive(vm, "times", prim_times);
+    joy_register_primitive(vm, "ifte", prim_ifte);
+    joy_register_primitive(vm, "map", prim_map);
+
+    joy_register_primitive(vm, "fold", prim_fold);
+    joy_register_primitive(vm, "filter", prim_filter);
+    joy_register_primitive(vm, "linrec", prim_linrec);
+    joy_register_primitive(vm, "binrec", prim_binrec);
+    
+    return vm;
+}
+
+void joy_destroy(joy_vm_t *vm) {
+    if (!vm) return;
+    jipc_mm_t *mm = vm->mm;
+    
+    /* Free all tracked objects */
+    joy_object_t *obj = vm->objects;
+    while (obj) {
+        joy_object_t *next = obj->next;
+        if (obj->type != JOY_OBJ_SYMBOL) {
+            mm->vtable->free(mm, obj->ptr);
+        }
+        mm->vtable->free(mm, obj);
+        obj = next;
+    }
+    
+    if (vm->stack) mm->vtable->free(mm, vm->stack);
+
+    if (vm->roots && mm->vtable->free) mm->vtable->free(mm, vm->roots);
+    
+    mm->vtable->free(mm, vm);
+}
+
+/* ============================================================
+ * Public API
+ * ============================================================ */
+size_t joy_stack_depth(const joy_vm_t *vm) {
+    return vm ? vm->sp : 0;
+}
+
+joy_status_t joy_stack_peek(const joy_vm_t *vm, size_t depth, joy_value_t *out) {
+    if (!vm || !out) return JOY_ERR_ARG;
+    if (depth >= vm->sp) return JOY_ERR_STACK_UNDERFLOW;
+    *out = vm->stack[vm->sp - 1 - depth];
+    return JOY_OK;
+}
+
+joy_status_t joy_stack_pop_int(joy_vm_t *vm, int64_t *out) {
+    if (!vm || !out) return JOY_ERR_ARG;
+    if (vm->sp == 0) return JOY_ERR_STACK_UNDERFLOW;
+    joy_value_t v = vm->stack[--vm->sp];
+    if (v.type != JOY_INT) return JOY_ERR_TYPE;
+    *out = v.data.i;
+    return JOY_OK;
+}
+
+const char *joy_error_string(joy_vm_t *vm) {
+    if (!vm) return "invalid VM";
+    return vm->error_msg ? vm->error_msg : "no error";
+}
+
+int joy_register_primitive(joy_vm_t *vm, const char *name, joy_prim_fn fn) {
+    if (!vm || !name || !fn) return -1;
+    if (vm->prim_count >= JOY_MAX_PRIMITIVES) return -1;
+    int sym = joy_intern(vm, name);
+    if (sym < 0) return -1;
+    joy_dict_define(vm, sym, joy_make_prim(fn));
+    return sym;
+}

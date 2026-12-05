@@ -1,0 +1,233 @@
+#include "joy_internal.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static jipc_mm_t *mm;
+
+static joy_vm_t *new_vm(void) {
+    joy_vm_t *vm = joy_create(mm);
+    assert(vm != NULL);
+    return vm;
+}
+
+static int64_t run_int(const char *src) {
+    joy_vm_t *vm = new_vm();
+    joy_status_t st = joy_execute_string(vm, src);
+    if (st != JOY_OK) {
+        fprintf(stderr, "\n  src: %s\n  error: %s\n", src, joy_error_string(vm));
+        assert(st == JOY_OK);
+    }
+    int64_t result = 0;
+    st = joy_stack_pop_int(vm, &result);
+    assert(st == JOY_OK);
+    joy_destroy(vm);
+    return result;
+}
+
+static joy_value_t run_top(const char *src) {
+    joy_vm_t *vm = new_vm();
+    joy_status_t st = joy_execute_string(vm, src);
+    if (st != JOY_OK) {
+        fprintf(stderr, "\n  src: %s\n  error: %s\n", src, joy_error_string(vm));
+        assert(st == JOY_OK);
+    }
+    joy_value_t v;
+    st = joy_stack_peek(vm, 0, &v);
+    assert(st == JOY_OK);
+    joy_destroy(vm);
+    return v;
+}
+
+/* FIXED: Peek into joy_value_t, then extract the integer */
+static void run_stack_ints(const char *src, int64_t *out, size_t n) {
+    joy_vm_t *vm = new_vm();
+    joy_status_t st = joy_execute_string(vm, src);
+    if (st != JOY_OK) {
+        fprintf(stderr, "\n  src: %s\n  error: %s\n", src, joy_error_string(vm));
+        assert(st == JOY_OK);
+    }
+    assert(joy_stack_depth(vm) == n);
+    for (size_t i = 0; i < n; i++) {
+        joy_value_t v;
+        st = joy_stack_peek(vm, n - 1 - i, &v);
+        assert(st == JOY_OK);
+        assert(v.type == JOY_INT);
+        out[i] = v.data.i;
+    }
+    joy_destroy(vm);
+}
+
+#define RUN_TEST(fn)                       \
+    do {                                   \
+        printf("Running %s... ", #fn);     \
+        fflush(stdout);                    \
+        fn();                              \
+        printf("PASSED\n");                \
+    } while (0)
+
+static void test_arithmetic(void) {
+    assert(run_int("1 2 +") == 3);
+    assert(run_int("10 3 -") == 7);
+    assert(run_int("4 5 *") == 20);
+    assert(run_int("20 4 div") == 5);
+    assert(run_int("-5 3 +") == -2);
+}
+
+static void test_stack_ops(void) {
+    assert(run_int("1 2 swap drop") == 2);
+    assert(run_int("5 dup +") == 10);
+    assert(run_int("1 2 3 drop drop") == 1);
+}
+
+static void test_comparison(void) {
+    joy_value_t v;
+    v = run_top("1 2 <");   assert(v.type == JOY_BOOLEAN && v.data.b == 1);
+    v = run_top("2 1 <");   assert(v.type == JOY_BOOLEAN && v.data.b == 0);
+    v = run_top("5 5 =");   assert(v.type == JOY_BOOLEAN && v.data.b == 1);
+    v = run_top("5 6 =");   assert(v.type == JOY_BOOLEAN && v.data.b == 0);
+    v = run_top("3 2 >");   assert(v.type == JOY_BOOLEAN && v.data.b == 1);
+}
+
+static void test_logic(void) {
+    joy_value_t v;
+    v = run_top("true false and"); assert(v.type == JOY_BOOLEAN && v.data.b == 0);
+    v = run_top("true false or");  assert(v.type == JOY_BOOLEAN && v.data.b == 1);
+    v = run_top("true not");       assert(v.type == JOY_BOOLEAN && v.data.b == 0);
+    v = run_top("false not");      assert(v.type == JOY_BOOLEAN && v.data.b == 1);
+}
+
+static void test_quotations(void) {
+    assert(run_int("[1 2 +] i") == 3);
+    assert(run_int("5 [dup *] i") == 25);
+    joy_value_t v = run_top("[1 2 +]");
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.type == JOY_INT);
+}
+
+static void test_dip(void) {
+    int64_t s[3];
+    run_stack_ints("1 2 [dup] dip", s, 3);
+    assert(s[0] == 1 && s[1] == 1 && s[2] == 2);
+
+    int64_t t[2];
+    run_stack_ints("10 1 [2 *] dip", t, 2);
+    assert(t[0] == 20 && t[1] == 1);
+
+    assert(run_int("7 99 [1 +] dip drop") == 8);
+}
+
+static void test_times(void) {
+    assert(run_int("1 5 [1 +] times") == 6);
+    assert(run_int("2 3 [dup *] times") == 256);
+    assert(run_int("7 0 [1 +] times") == 7);
+}
+
+static void test_ifte(void) {
+    assert(run_int("[true]  [1] [2] ifte") == 1);
+    assert(run_int("[false] [1] [2] ifte") == 2);
+    assert(run_int("[5 3 >] [10] [20] ifte") == 10);
+    assert(run_int("[2 3 >] [10] [20] ifte") == 20);
+    assert(run_int("4 [dup 2 >] [100] [200] ifte") == 100);
+}
+
+static void test_list_ops(void) {
+    assert(run_int("[1 2 3] first") == 1);
+    assert(run_int("[1 2 3] rest first") == 2);
+    assert(run_int("1 [2 3] cons first") == 1);
+    joy_value_t v;
+    v = run_top("[] null");   assert(v.type == JOY_BOOLEAN && v.data.b == 1);
+    v = run_top("[1] null");  assert(v.type == JOY_BOOLEAN && v.data.b == 0);
+    v = run_top("[] rest");   assert(v.type == JOY_LIST && v.data.list == NULL);
+}
+
+static void test_map(void) {
+    joy_vm_t *vm = new_vm();
+    joy_status_t st = joy_execute_string(vm, "[1 2 3] [dup *] map");
+    assert(st == JOY_OK);
+    assert(joy_stack_depth(vm) == 1);
+
+    joy_value_t v;
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    joy_list_t *p = v.data.list;
+    assert(p && p->head.type == JOY_INT && p->head.data.i == 1);
+    p = p->tail;
+    assert(p && p->head.type == JOY_INT && p->head.data.i == 4);
+    p = p->tail;
+    assert(p && p->head.type == JOY_INT && p->head.data.i == 9);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    joy_value_t e = run_top("[] [dup *] map");
+    assert(e.type == JOY_LIST && e.data.list == NULL);
+}
+
+static void test_define(void) {
+    assert(run_int("DEFINE square == dup * ; 5 square") == 25);
+    assert(run_int("DEFINE double == 2 * ; 7 double") == 14);
+    assert(run_int("DEFINE inc == 1 + ; 10 inc inc inc") == 13);
+    assert(run_int("cube == dup dup * * ; 3 cube") == 27);
+    assert(run_int("DEFINE sq == dup * ; DEFINE q4 == sq sq ; 2 q4") == 16);
+    assert(run_int("DEFINE sq == dup * ; [1 2 3] [sq] map first") == 1);
+}
+
+static void test_errors(void) {
+    joy_vm_t *vm = new_vm();
+    assert(joy_execute_string(vm, "1 2 3 + +") == JOY_OK);
+    assert(joy_execute_string(vm, "drop +") == JOY_ERR_STACK_UNDERFLOW);
+    assert(joy_execute_string(vm, "1 \"a\" +") == JOY_ERR_TYPE);
+    assert(joy_execute_string(vm, "1 0 div") == JOY_ERR_DIVZERO);
+    assert(joy_execute_string(vm, "undefined_word") == JOY_ERR_UNDEFINED);
+    assert(joy_execute_string(vm, "[1 2") == JOY_ERR_PARSE);
+    assert(joy_execute_string(vm, "== 1 ;") == JOY_ERR_PARSE);
+    assert(joy_execute_string(vm, "6 7 +") == JOY_OK);
+    assert(run_int("6 7 +") == 13);
+    joy_destroy(vm);
+}
+
+static void test_gc(void) {
+    joy_vm_t *vm = new_vm();
+    
+    /* Allocate many objects to trigger GC */
+    joy_execute_string(vm, "DEFINE make_list == [1 2 3 4 5] ;");
+    for (int i = 0; i < 100; i++) {
+        joy_execute_string(vm, "make_list drop");
+    }
+    
+    size_t before = joy_gc_live_objects(vm);
+    joy_gc_collect(vm);
+    size_t after = joy_gc_live_objects(vm);
+    
+    /* GC should have freed unreachable lists */
+    assert(after < before);
+    
+    /* VM should still work after GC */
+    assert(run_int("10 20 +") == 30);
+    
+    joy_destroy(vm);
+}
+
+int main(void) {
+    mm = jipc_mm_create_default();
+    assert(mm != NULL);
+
+    printf("=== Joy Language Test Suite ===\n");
+    RUN_TEST(test_gc);
+    RUN_TEST(test_arithmetic);
+    RUN_TEST(test_stack_ops);
+    RUN_TEST(test_comparison);
+    RUN_TEST(test_logic);
+    RUN_TEST(test_quotations);
+    RUN_TEST(test_dip);
+    RUN_TEST(test_times);
+    RUN_TEST(test_ifte);
+    RUN_TEST(test_list_ops);
+    RUN_TEST(test_map);
+    RUN_TEST(test_define);
+    RUN_TEST(test_errors);
+    printf("===============================\nAll tests passed!\n");
+
+    jipc_mm_destroy(mm);
+    return 0;
+}

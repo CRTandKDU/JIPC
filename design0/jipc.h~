@@ -1,0 +1,58 @@
+#ifndef JIPC_H
+#define JIPC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* Opaque VM handle. Internal state is hidden from the embedder. */
+typedef struct jipc_vm jipc_vm_t;
+
+/* ==========================================
+ * Memory Manager / GC Interface
+ * ========================================== */
+typedef struct jipc_mm jipc_mm_t;
+
+/* Vtable for swapping in different GC implementations */
+typedef struct jipc_mm_vtable {
+    void* (*alloc)(jipc_mm_t* mm, size_t size);
+    void  (*free)(jipc_mm_t* mm, void* ptr);
+    void  (*collect)(jipc_mm_t* mm); /* Trigger GC cycle */
+    void  (*destroy)(jipc_mm_t* mm); /* Cleanup MM specific state */
+} jipc_mm_vtable_t;
+
+struct jipc_mm {
+    const jipc_mm_vtable_t* vtable;
+    void* state; /* Opaque pointer for MM-specific data (e.g., GC roots, heaps) */
+};
+
+/* ==========================================
+ * VM Configuration & API
+ * ========================================== */
+typedef struct {
+    size_t stack_size;
+    jipc_mm_t* memory_manager; /* Injected MM/GC instance */
+} jipc_config_t;
+
+/* Lifecycle & Execution */
+jipc_vm_t* jipc_create(const jipc_config_t* config);
+void       jipc_destroy(jipc_vm_t* vm);
+int        jipc_load(jipc_vm_t* vm, const int64_t* bytecode, size_t length);
+int        jipc_execute(jipc_vm_t* vm);
+void       jipc_gc_collect(jipc_vm_t* vm);
+
+/* Default Memory Manager (Naive malloc/free, no GC) */
+jipc_mm_t* jipc_mm_create_default(void);
+void       jipc_mm_destroy(jipc_mm_t* mm);
+
+/* ==========================================
+ * Instruction Set (Minimal Example)
+ * ========================================== */
+typedef enum {
+    JIPC_OP_HALT = 0,
+    JIPC_OP_PUSH,
+    JIPC_OP_ADD,
+    JIPC_OP_ALLOC, /* Allocates memory via the injected MM */
+    JIPC_OP_GC     /* Explicitly triggers the injected GC */
+} jipc_opcode_t;
+
+#endif /* JIPC_H */

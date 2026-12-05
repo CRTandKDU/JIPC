@@ -1,0 +1,1 @@
+DEFINE factorial == [null] [pop 1] [uncons] [*] linrec ;
