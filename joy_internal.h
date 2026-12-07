@@ -11,61 +11,65 @@
 #define JOY_MAX_REC_DEPTH  1000
 
 typedef struct {
-    char *name;
-    int   id;
+  char *name;
+  int   id;
 } joy_symbol_t;
 
 typedef struct joy_dict_entry {
-    int                    sym;
-    joy_value_t            def;
-    struct joy_dict_entry *next;
+  int                    sym;
+  joy_value_t            def;
+  struct joy_dict_entry *next;
 } joy_dict_entry_t;
 
 typedef struct joy_prim_entry {
-    char       *name;
-    joy_prim_fn fn;
+  char       *name;
+  joy_prim_fn fn;
 } joy_prim_entry_t;
 
 typedef enum {
-    JOY_OBJ_LIST,
-    JOY_OBJ_STRING,
-    JOY_OBJ_SYMBOL,
-    JOY_OBJ_DICT_ENTRY
+  JOY_OBJ_LIST,
+  JOY_OBJ_STRING,
+  JOY_OBJ_SYMBOL,
+  JOY_OBJ_DICT_ENTRY
 } joy_obj_type_t;
 
 typedef struct joy_object {
-    joy_obj_type_t     type;
-    int                marked;
-    void              *ptr;
-    struct joy_object *next;
+  joy_obj_type_t     type;
+  int                marked;
+  void              *ptr;
+  struct joy_object *next;
 } joy_object_t;
 
 struct joy_vm {
-    jipc_mm_t   *mm;
-    joy_value_t *stack;
-    size_t       stack_size;
-    size_t       sp;
+  jipc_mm_t   *mm;
+  joy_value_t *stack;
+  size_t       stack_size;
+  size_t       sp;
 
-    joy_symbol_t      symbols[JOY_MAX_SYMBOLS];
-    size_t            symbol_count;
-    joy_dict_entry_t *dict[JOY_DICT_BUCKETS];
-    joy_prim_entry_t  prims[JOY_MAX_PRIMITIVES];
-    size_t            prim_count;
+  joy_symbol_t      symbols[JOY_MAX_SYMBOLS];
+  size_t            symbol_count;
+  joy_dict_entry_t *dict[JOY_DICT_BUCKETS];
+  joy_prim_entry_t  prims[JOY_MAX_PRIMITIVES];
+  size_t            prim_count;
 
-    joy_status_t last_error;
-    const char  *error_msg;
+  joy_status_t last_error;
+  const char  *error_msg;
 
-    /* GC tracking */
-    joy_object_t *objects;
-    size_t        object_count;
+  /* GC tracking */
+  joy_object_t *objects;
+  size_t        object_count;
 
-    /* Shadow root stack: values held only in C locals during primitives */
-    joy_value_t *roots;
-    size_t       root_count;
-    size_t       root_cap;
+  /* Shadow root stack: values held only in C locals during primitives */
+  joy_value_t *roots;
+  size_t       root_count;
+  size_t       root_cap;
 
-    /* Native recursion guard */
-    size_t rec_depth;
+  /* Native recursion guard */
+  size_t rec_depth;
+
+  /* Callback handling */
+  struct joy_vm *thisvm;
+  joy_vm_cb_ptr cb;
 };
 
 int         joy_intern(joy_vm_t *vm, const char *name);

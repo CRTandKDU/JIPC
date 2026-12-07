@@ -153,6 +153,7 @@ jipc_vm_t *jipc_create(const jipc_config_t *config)
     return vm;
 }
 
+
 void jipc_destroy(jipc_vm_t *vm)
 {
     if (!vm) return;

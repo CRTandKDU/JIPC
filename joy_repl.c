@@ -56,6 +56,12 @@ static void print_stack(const joy_vm_t *vm) {
     printf("\n");
 }
 
+static void stack_cb( joy_vm_t *vm, joy_value_t v ){
+  print_stack( vm );
+  print_value( vm, v );
+  printf("\n");
+}
+
 int main(int argc, char **argv) {
     jipc_mm_t *mm = jipc_mm_create_default();
     if (!mm) {
@@ -63,6 +69,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* joy_vm_t *vm = joy_create_cb(mm, stack_cb); */
     joy_vm_t *vm = joy_create(mm);
     if (!vm) {
         fprintf(stderr, "Failed to create Joy VM\n");

@@ -420,6 +420,160 @@ static void test_list_extras(void) {
     assert(run_int("[10 20 30 40] 3 at") == 40);
 }
 
+static void test_string_primitives(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    
+    /* concatenate */
+    vm = new_vm();
+    run_ok(vm, "\"Hello\" \"world\" concatenate");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "Hello world") == 0);
+    joy_destroy(vm);
+    
+    /* length on strings */
+    vm = new_vm();
+    run_ok(vm, "\"Hello\" length");
+    assert(top_int(vm) == 5);
+    joy_destroy(vm);
+    
+    /* at on strings */
+    vm = new_vm();
+    run_ok(vm, "\"abcde\" 2 at");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "c") == 0);
+    joy_destroy(vm);
+    
+    /* substring */
+    vm = new_vm();
+    run_ok(vm, "\"abcde\" 1 3 substring");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "bcd") == 0);
+    joy_destroy(vm);
+    
+    /* = on strings */
+    vm = new_vm();
+    run_ok(vm, "\"abc\" \"abc\" =");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_BOOLEAN);
+    assert(v.data.b == 1);
+    joy_destroy(vm);
+    
+    vm = new_vm();
+    run_ok(vm, "\"abc\" \"def\" =");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_BOOLEAN);
+    assert(v.data.b == 0);
+    joy_destroy(vm);
+}
+
+static void test_split(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    
+    /* split on lists */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3 2 5] 2 [>] split");
+    assert(joy_stack_depth(vm) == 2);
+    
+    /* post list (top of stack) */
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 3);
+    
+    /* pre list */
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->head.data.i == 2);
+    joy_destroy(vm);
+
+    /* split on lists */
+    vm = new_vm();
+    run_ok(vm, "[1 2 6 3 4 5] [] [dup 2 > swap 5 < and] split");
+    assert(joy_stack_depth(vm) == 2);
+    
+    /* post list (top of stack) */
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 3);
+    
+    /* pre list */
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->head.data.i == 2);
+    joy_destroy(vm);
+
+    /* split on lists */
+    vm = new_vm();
+    run_ok(vm, "[1 2 6 3 4 5] [2 5] [swap [i] dip dup [>] dip swap [swap >] dip and] split");
+    assert(joy_stack_depth(vm) == 2);
+    
+    /* post list (top of stack) */
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 3);
+    
+    /* pre list */
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->head.data.i == 2);
+    joy_destroy(vm);
+
+    /* split on strings */
+    vm = new_vm();
+    run_ok(vm, "\"abcde\" \"c\" [=] split");
+    assert(joy_stack_depth(vm) == 2);
+    
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "cde") == 0);
+    
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "ab") == 0);
+    joy_destroy(vm);
+}
+
+static void test_splitat(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    
+    /* splitat on lists */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3 4 1 2 3 4] 3 splitat");
+    assert(joy_stack_depth(vm) == 2);
+    
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 4);
+    
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->head.data.i == 2);
+    assert(v.data.list->tail->tail->head.data.i == 3);
+    joy_destroy(vm);
+    
+    /* splitat on strings */
+    vm = new_vm();
+    run_ok(vm, "\"abcdeabcde\" 4 splitat");
+    assert(joy_stack_depth(vm) == 2);
+    
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "eabcde") == 0);
+    
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "abcd") == 0);
+    joy_destroy(vm);
+}
 
 int main(void) {
     mm = jipc_mm_create_default();
@@ -449,6 +603,10 @@ int main(void) {
 
     RUN_TEST(test_list_extras);
     RUN_TEST(test_type_conversion);
+
+    RUN_TEST(test_string_primitives);
+    RUN_TEST(test_split);
+    RUN_TEST(test_splitat);
     printf("===============================\nAll tests passed!\n");
 
     jipc_mm_destroy(mm);

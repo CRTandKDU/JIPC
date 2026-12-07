@@ -7,6 +7,7 @@
 
 typedef struct joy_vm joy_vm_t;
 
+
 typedef enum {
     JOY_OK = 0,
     JOY_ERR_ARG,
@@ -51,7 +52,10 @@ struct joy_list {
     joy_list_t *tail;
 };
 
+typedef void (*joy_vm_cb_ptr)(joy_vm_t *, joy_value_t );
+
 joy_vm_t *joy_create(jipc_mm_t *mm);
+joy_vm_t *joy_create_cb(jipc_mm_t *mm, joy_vm_cb_ptr func);
 void joy_destroy(joy_vm_t *vm);
 
 joy_status_t joy_execute_string(joy_vm_t *vm, const char *src);

@@ -62,6 +62,7 @@ int jipc_register_native(jipc_vm_t *vm, jipc_native_func_t func);
 /* ==========================================================
  * VM lifecycle
  * ========================================================== */
+
 typedef struct {
     size_t     stack_size;
     jipc_mm_t *memory_manager;
