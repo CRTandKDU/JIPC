@@ -1,0 +1,88 @@
+DEFINE small == length 2 < ;
+DEFINE swapdip == [swap] dip;
+DEFINE qsort == [small] [] [uncons dup [[>] partition] dip swap swapdip] [swapdip cons concat] binrec ;
+
+# DEFINE small == length 2 < ;
+# DEFINE qsort == [small] [] [uncons [>] split] [[swap] dip cons concat] binrec ;
+
+# A form of 'dolist'
+# Note: linrec does a sort of dip.
+# [1 2 3] [null] [pop] [uncons puts] [pop] linrec
+
+# A form of quote
+DEFINE quote == [] cons ;
+DEFINE second == rest first ;
+DEFINE skipat == splitat rest concat ;
+
+DEFINE min2 == dup2 [>] [swap] [] ifte drop ;
+DEFINE max2 == dup2 [<] [swap] [] ifte drop ;
+DEFINE min  == dup first [min2] fold ;
+DEFINE max  == dup first [max2] fold ;
+
+DEFINE minindices2 == dup2 [[second] dip second >] [swap] [] ifte drop ; 
+DEFINE maxindices2 == dup2 [[second] dip second <] [swap] [] ifte drop ;
+
+DEFINE minindices == dup first [minindices2] fold ;
+DEFINE maxindices == dup first [maxindices2] fold ;
+
+# Input: list
+# Output: list of pairs [<pos> <val at pos in list>]
+DEFINE indices == [0]
+[
+  [dup first] dip quote cons
+  [rest] dip
+  dup first 1 + quote
+  swap quote concat
+  swap concat
+]
+fold
+rest ;
+
+# Selection sort: recursive functional definitions
+
+# "linrec" pushes the top of the stack into an accumulated list of
+# minimum values, yielding the final sorted list. The R1 quotation
+# provides the initial value of the accumulator, namely "[]".
+
+# The R2 quotation's signature is: -> indices L -- min indices* L*
+# where:
+
+# - "L" is the list of values to be sorted;
+
+# - "indices" is the list of pairs "[position value-at-position]" in
+#   list "L" as built by "indices";
+
+# - "L*" is the list L without its min value (deleted by "skipat");
+
+# - "indices*" is the list of pairs "[position value-at-position]" in
+#   list "L*"
+
+# Finally "swap cons" consumes the "min" resulting from R2 to push it
+# into the sorted list.
+
+DEFINE selsort+ == dup indices
+[null]
+[[]]
+[
+  minindices dup
+  first swap
+  [skipat dup indices] dip
+  second
+]
+[swap cons]
+linrec
+swap drop swap drop ;
+
+DEFINE selsort- == dup indices
+[null]
+[[]]
+[
+  maxindices dup
+  first swap
+  [skipat dup indices] dip
+  second
+]
+[swap cons]
+linrec
+swap drop swap drop ;
+

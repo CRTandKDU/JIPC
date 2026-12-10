@@ -118,6 +118,7 @@ int main(int argc, char **argv) {
         joy_status_t status = joy_execute_string(vm, line);
         if (status != JOY_OK) {
             printf("Error: %s\n", joy_error_string(vm));
+            print_stack(vm);
         } else {
             print_stack(vm);
         }

@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <inttypes.h>
 
 static jipc_mm_t *mm;
 
@@ -19,10 +20,33 @@ static void run_ok(joy_vm_t *vm, const char *src) {
     }
 }
 
+static int64_t peek_int(joy_vm_t *vm, size_t depth) {
+    joy_value_t v;
+    if (joy_stack_peek(vm, depth, &v) != JOY_OK) {
+        fprintf(stderr, "\n  peek_int(depth=%" PRIu64 "): out of range\n",
+                (uint64_t)depth);
+        assert(0);
+    }
+    if (v.type != JOY_INT) {
+        fprintf(stderr, "\n  peek_int(depth=%" PRIu64 "): expected integer, got type %d\n",
+                (uint64_t)depth, (int)v.type);
+        assert(0);
+    }
+    return v.data.i;
+}
+
 static int64_t top_int(joy_vm_t *vm) {
+    joy_value_t v;
+    if (joy_stack_peek(vm, 0, &v) != JOY_OK) {
+        fprintf(stderr, "\n  top_int: empty stack\n");
+        assert(0);
+    }
+    if (v.type != JOY_INT) {
+        fprintf(stderr, "\n  top_int: expected integer, got type %d\n", (int)v.type);
+        assert(0);
+    }
     int64_t r = 0;
-    joy_status_t st = joy_stack_pop_int(vm, &r);
-    assert(st == JOY_OK);
+    assert(joy_stack_pop_int(vm, &r) == JOY_OK);
     return r;
 }
 
@@ -429,8 +453,28 @@ static void test_string_primitives(void) {
     run_ok(vm, "\"Hello\" \"world\" concatenate");
     assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
     assert(v.type == JOY_STRING);
-    assert(strcmp(v.data.s, "Hello world") == 0);
+    assert(strcmp(v.data.s, "Helloworld") == 0);
     joy_destroy(vm);
+
+    /* identities */
+    vm = new_vm();
+    run_ok(vm, "\"a\" \"b\" concatenate");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "ab") == 0);
+    joy_destroy(vm);
+
+    vm = new_vm();
+    run_ok(vm, "\"\" \"abc\" concatenate");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "abc") == 0);
+    joy_destroy(vm);
+
+    vm = new_vm();
+    run_ok(vm, "\"abc\" \"\" concatenate");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "abc") == 0);
+    joy_destroy(vm);    /* concatenate */
+
     
     /* length on strings */
     vm = new_vm();
@@ -575,6 +619,362 @@ static void test_splitat(void) {
     joy_destroy(vm);
 }
 
+static void test_cons_duality(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+
+    /* uncons swons == id :  [1 2 3] → [2 3] 1 → [1 2 3] */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] uncons swons");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->head.data.i == 2);
+    assert(v.data.list->tail->tail->head.data.i == 3);
+    assert(v.data.list->tail->tail->tail == NULL);
+    joy_destroy(vm);
+
+    /* unswons cons == id :  [1 2 3] → 1 [2 3] → [1 2 3] */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] unswons cons");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 1);
+    joy_destroy(vm);
+
+    /* swons uncons == id :  [2 3] 1 → [1 2 3] → [2 3] 1   (int on top) */
+    vm = new_vm();
+    run_ok(vm, "[2 3] 1 swons uncons");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_INT && v.data.i == 1);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 2);
+    joy_destroy(vm);
+
+    /* cons unswons == id :  1 [2 3] → [1 2 3] → 1 [2 3]   (list on top) */
+    vm = new_vm();
+    run_ok(vm, "1 [2 3] cons unswons");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 2);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_INT && v.data.i == 1);
+    joy_destroy(vm);
+}
+
+static void test_fold_string(void) {
+    assert(run_int("\"hello\" 0 [pop 1 +] fold") == 5);
+    assert(run_int("\"\" 0 [pop 1 +] fold") == 0);
+    assert(run_int("\"\" 42 [+] fold") == 42);
+    assert(run_int("\"123\" 0 [integer +] fold") == 6);   /* or [int +] */
+
+    /* list behaviour must be unchanged */
+    assert(run_int("[1 2 3 4 5] 0 [+] fold") == 15);
+    assert(run_int("[] 42 [+] fold") == 42);
+
+    /* string folded into a list of one-char strings */
+    joy_vm_t *vm = new_vm();
+    run_ok(vm, "\"abc\" [] [swap cons] fold");
+    joy_value_t v;
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.type == JOY_STRING);
+    assert(strcmp(v.data.list->head.data.s, "c") == 0);
+    assert(strcmp(v.data.list->tail->head.data.s, "b") == 0);
+    assert(strcmp(v.data.list->tail->tail->head.data.s, "a") == 0);
+    assert(v.data.list->tail->tail->tail == NULL);
+    joy_destroy(vm);
+}
+
+static void test_infra(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+
+    /* [1 2 3] [+] infra → [1 5] */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] [+] infra");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list->head.data.i == 1);
+    assert(v.data.list->tail->head.data.i == 5);
+    assert(v.data.list->tail->tail == NULL);
+    joy_destroy(vm);
+
+    /* identity and empty cases */
+    assert(run_int("[1 2 3] [] infra length") == 3);
+    assert(run_int("[] [1 2 +] infra first") == 3);
+    assert(run_int("[] [] infra length") == 0);
+    assert(run_int("[1 2 3] [dup *] infra 2 at") == 9);
+
+    /* caller's stack preserved: 99 [1 2] [+] infra → 99 [3] */
+    vm = new_vm();
+    run_ok(vm, "99 [1 2] [+] infra");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 3);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_INT && v.data.i == 99);
+    joy_destroy(vm);
+
+    vm = new_vm();
+    run_ok(vm, "99 [1 2] [+] infra");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 3);
+    assert(peek_int(vm, 1) == 99);
+    joy_destroy(vm);
+
+    /* the floor: P must not reach into the caller's stack */
+    vm = new_vm();
+    assert(joy_execute_string(vm, "99 [1] [+] infra") == JOY_ERR_STACK_UNDERFLOW);
+    joy_destroy(vm);
+
+    /* nested infra */
+    assert(run_int("[[1 2 3]] [[+] infra] infra first length") == 2);
+    assert(run_int("[[1 2 3]] [[+] infra] infra first first") == 1);
+}
+
+static void test_set_at(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    joy_list_t *p;
+
+    /* [1 2 3 4] 2 100 set_at → [1 2 100 4] */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3 4] 2 100 set_at");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    p = v.data.list;
+    assert(p && p->head.data.i == 1);   p = p->tail;
+    assert(p && p->head.data.i == 2);   p = p->tail;
+    assert(p && p->head.data.i == 100); p = p->tail;
+    assert(p && p->head.data.i == 4);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    /* "Hallo" 1 "e" set_at → "Hello" */
+    vm = new_vm();
+    run_ok(vm, "\"Hallo\" 1 \"e\" set_at");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "Hello") == 0);
+    joy_destroy(vm);
+
+    /* character literal accepted as well */
+    vm = new_vm();
+    run_ok(vm, "\"Hallo\" 1 'e' set_at");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "Hello") == 0);
+    joy_destroy(vm);
+
+    /* endpoints */
+    assert(run_int("[1 2 3] 0 9 set_at first") == 9);
+    assert(run_int("[1 2 3] 2 9 set_at 2 at") == 9);
+
+    /* persistence: the original must be untouched */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] dup 0 99 set_at");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 99);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list->head.data.i == 1);
+    joy_destroy(vm);
+
+    vm = new_vm();
+    run_ok(vm, "\"Hallo\" dup 1 \"e\" set_at");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "Hello") == 0);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "Hallo") == 0);
+    joy_destroy(vm);
+
+    /* errors */
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1 2 3] 3 9 set_at")   == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1 2 3] -1 9 set_at")  == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[] 0 9 set_at")        == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "\"abc\" 3 \"z\" set_at") == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "\"\" 0 \"z\" set_at")    == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "\"abc\" 0 \"zz\" set_at") == JOY_ERR_TYPE);
+    joy_destroy(vm);
+}
+
+static void test_switchij(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    joy_list_t *p;
+
+    /* [1 2 3 4 5] 1 4 switchij → [1 5 3 4 2] */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3 4 5] 1 4 switchij");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    p = v.data.list;
+    assert(p && p->head.data.i == 1); p = p->tail;
+    assert(p && p->head.data.i == 5); p = p->tail;
+    assert(p && p->head.data.i == 3); p = p->tail;
+    assert(p && p->head.data.i == 4); p = p->tail;
+    assert(p && p->head.data.i == 2);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    /* "abcd" 0 2 switchij → "cbad" */
+    vm = new_vm();
+    run_ok(vm, "\"abcd\" 0 2 switchij");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_STRING);
+    assert(strcmp(v.data.s, "cbad") == 0);
+    joy_destroy(vm);
+
+    /* index order is irrelevant */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3 4 5] 4 1 switchij");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.data.list->tail->head.data.i == 5);
+    joy_destroy(vm);
+
+    /* adjacent, endpoints, and self-swap */
+    assert(run_int("[1 2 3] 0 1 switchij first") == 2);
+    assert(run_int("[1 2 3] 0 2 switchij 2 at") == 1);
+    assert(run_int("[1 2 3] 1 1 switchij 1 at") == 2);
+    assert(run_int("[1 2 3] 1 1 switchij length") == 3);
+
+    vm = new_vm();
+    run_ok(vm, "\"abcd\" 0 3 switchij");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "dbca") == 0);
+    joy_destroy(vm);
+
+    /* persistence: original untouched */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] dup 0 2 switchij");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.data.list->head.data.i == 3);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(v.data.list->head.data.i == 1);
+    joy_destroy(vm);
+
+    vm = new_vm();
+    run_ok(vm, "\"abcd\" dup 0 2 switchij");
+    assert(joy_stack_depth(vm) == 2);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "cbad") == 0);
+    assert(joy_stack_peek(vm, 1, &v) == JOY_OK);
+    assert(strcmp(v.data.s, "abcd") == 0);
+    joy_destroy(vm);
+
+    /* an involution: swapping twice restores the original */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3 4 5] 1 4 switchij 1 4 switchij");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    p = v.data.list;
+    for (int64_t k = 1; k <= 5; k++) { assert(p && p->head.data.i == k); p = p->tail; }
+    assert(p == NULL);
+    joy_destroy(vm);
+
+    /* errors */
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1 2 3] 0 3 switchij")   == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1 2 3] -1 2 switchij")  == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[] 0 1 switchij")        == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "\"abc\" 0 3 switchij")   == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "\"\" 0 1 switchij")      == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1 2 3] 0 \"x\" switchij") == JOY_ERR_TYPE);
+    joy_destroy(vm);
+}
+
+static void test_stack_shuffles(void) {
+    joy_vm_t *vm;
+
+    /* 1 2 over → array [1 2 1], top = 1 */
+    vm = new_vm();
+    run_ok(vm, "1 2 over");
+    assert(joy_stack_depth(vm) == 3);
+    assert(peek_int(vm, 0) == 1);
+    assert(peek_int(vm, 1) == 2);
+    assert(peek_int(vm, 2) == 1);
+    joy_destroy(vm);
+
+    /* 1 2 dup2 → array [1 2 1 2], top = 2 */
+    vm = new_vm();
+    run_ok(vm, "1 2 dup2");
+    assert(joy_stack_depth(vm) == 4);
+    assert(peek_int(vm, 0) == 2);
+    assert(peek_int(vm, 1) == 1);
+    assert(peek_int(vm, 2) == 2);
+    assert(peek_int(vm, 3) == 1);
+    joy_destroy(vm);
+
+    /* 1 2 3 rot → array [2 3 1], top = 1 */
+    vm = new_vm();
+    run_ok(vm, "1 2 3 rot");
+    assert(joy_stack_depth(vm) == 3);
+    assert(peek_int(vm, 0) == 1);
+    assert(peek_int(vm, 1) == 3);
+    assert(peek_int(vm, 2) == 2);
+    joy_destroy(vm);
+
+    /* over drop == id */
+    vm = new_vm();
+    run_ok(vm, "1 2 over drop");
+    assert(joy_stack_depth(vm) == 2);
+    assert(peek_int(vm, 0) == 2);
+    assert(peek_int(vm, 1) == 1);
+    joy_destroy(vm);
+
+    /* rot rot rot == id */
+    vm = new_vm();
+    run_ok(vm, "1 2 3 rot rot rot");
+    assert(peek_int(vm, 0) == 3);
+    assert(peek_int(vm, 1) == 2);
+    assert(peek_int(vm, 2) == 1);
+    joy_destroy(vm);
+
+    /* underflow */
+    vm = new_vm();
+    assert(joy_execute_string(vm, "1 over")  == JOY_ERR_STACK_UNDERFLOW);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "1 dup2")  == JOY_ERR_STACK_UNDERFLOW);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "1 2 rot") == JOY_ERR_STACK_UNDERFLOW);
+    joy_destroy(vm);
+
+    /* infra isolation */
+    vm = new_vm();
+    assert(joy_execute_string(vm, "99 [1] [over] infra") == JOY_ERR_STACK_UNDERFLOW);
+    joy_destroy(vm);
+}
+
 int main(void) {
     mm = jipc_mm_create_default();
     assert(mm != NULL);
@@ -607,6 +1007,14 @@ int main(void) {
     RUN_TEST(test_string_primitives);
     RUN_TEST(test_split);
     RUN_TEST(test_splitat);
+    RUN_TEST(test_cons_duality);
+
+    RUN_TEST(test_fold_string);
+    RUN_TEST(test_infra);
+    RUN_TEST(test_set_at);
+    RUN_TEST(test_switchij);
+    RUN_TEST(test_stack_shuffles);
+    
     printf("===============================\nAll tests passed!\n");
 
     jipc_mm_destroy(mm);

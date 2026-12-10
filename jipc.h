@@ -3,13 +3,13 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "jipc_mm.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct jipc_vm jipc_vm_t;
-typedef struct jipc_mm jipc_mm_t;
 
 typedef enum {
     JIPC_OK                  =   0,
@@ -25,44 +25,11 @@ typedef enum {
     JIPC_ERR_NULL_PTR        = -10
 } jipc_status_t;
 
-/* ==========================================================
- * Pluggable memory manager / GC interface
- * ========================================================== */
-
-/* Mark callback: the VM calls this to tell the GC about a live pointer */
-typedef void (*jipc_mark_fn)(void *ptr, void *ctx);
-
-/* Root scanner: the VM implements this to enumerate all live references */
-typedef void (*jipc_scan_roots_fn)(jipc_mm_t *mm, jipc_mark_fn mark, void *ctx);
-
-typedef struct jipc_mm_vtable {
-    void *(*alloc)(jipc_mm_t *mm, size_t size);
-    void  (*free)(jipc_mm_t *mm, void *ptr);
-    void  (*collect)(jipc_mm_t *mm);
-    void  (*destroy)(jipc_mm_t *mm);
-    
-    /* Phase 4: GC support */
-    void  (*scan_roots)(jipc_mm_t *mm, jipc_scan_roots_fn scanner, void *ctx);
-} jipc_mm_vtable_t;
-
-struct jipc_mm {
-    const jipc_mm_vtable_t *vtable;
-    void                   *state;
-};
-
-jipc_mm_t *jipc_mm_create_default(void);
-void       jipc_mm_destroy(jipc_mm_t *mm);
-
-/* ==========================================================
- * Native functions
- * ========================================================== */
+/* Native functions */
 typedef int64_t (*jipc_native_func_t)(jipc_vm_t *vm, int argc, int64_t *argv);
 int jipc_register_native(jipc_vm_t *vm, jipc_native_func_t func);
 
-/* ==========================================================
- * VM lifecycle
- * ========================================================== */
-
+/* VM lifecycle */
 typedef struct {
     size_t     stack_size;
     jipc_mm_t *memory_manager;

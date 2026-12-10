@@ -45,7 +45,8 @@ struct joy_vm {
   joy_value_t *stack;
   size_t       stack_size;
   size_t       sp;
-
+  size_t       stack_floor;   /* lowest index the running program may pop */
+  
   joy_symbol_t      symbols[JOY_MAX_SYMBOLS];
   size_t            symbol_count;
   joy_dict_entry_t *dict[JOY_DICT_BUCKETS];

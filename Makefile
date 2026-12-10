@@ -1,16 +1,30 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -g -O2
+CC      = gcc
+CFLAGS  = -Wall -Wextra -std=c99 -g -O2
+LDLIBS  =
+
+MM_SRC   = jipc_mm.c
+VM_SRC   = jipc_vm.c
+JOY_SRC  = joy.c
+
+MM_HDR   = jipc_mm.h
+VM_HDR   = jipc.h jipc_internal.h
+JOY_HDR  = joy.h joy_internal.h
 
 all: main test test_joy joy_repl
 
-main: jipc.c main.c jipc.h jipc_internal.h
-	$(CC) $(CFLAGS) -o main jipc.c main.c
+# JIPC bytecode VM (needs MM + VM)
+main: $(MM_SRC) $(VM_SRC) main.c $(MM_HDR) $(VM_HDR)
+	$(CC) $(CFLAGS) -o main $(MM_SRC) $(VM_SRC) main.c $(LDLIBS)
 
-test: jipc.c test_jipc.c jipc.h jipc_internal.h
-	$(CC) $(CFLAGS) -o test jipc.c test_jipc.c
+test: $(MM_SRC) $(VM_SRC) test_jipc.c $(MM_HDR) $(VM_HDR)
+	$(CC) $(CFLAGS) -o test $(MM_SRC) $(VM_SRC) test_jipc.c $(LDLIBS)
 
-test_joy: jipc.c joy.c test_joy.c jipc.h jipc_internal.h joy.h joy_internal.h
-	$(CC) $(CFLAGS) -o test_joy jipc.c joy.c test_joy.c
+# Joy: MM only — the bytecode engine is not linked
+test_joy: $(MM_SRC) $(JOY_SRC) test_joy.c $(MM_HDR) $(JOY_HDR)
+	$(CC) $(CFLAGS) -o test_joy $(MM_SRC) $(JOY_SRC) test_joy.c $(LDLIBS)
+
+joy_repl: $(MM_SRC) $(JOY_SRC) joy_repl.c $(MM_HDR) $(JOY_HDR)
+	$(CC) $(CFLAGS) -o joy_repl $(MM_SRC) $(JOY_SRC) joy_repl.c $(LDLIBS)
 
 run_test: test
 	./test
@@ -18,18 +32,13 @@ run_test: test
 run_joy: test_joy
 	./test_joy
 
-joy_repl: jipc.c joy.c joy_repl.c jipc.h jipc_internal.h joy.h
-	$(CC) $(CFLAGS) -o joy_repl jipc.c joy.c joy_repl.c
-
 run_repl: joy_repl
 	./joy_repl
 
+run_all: run_test run_joy
+
 clean:
-ifeq ($(OS),Windows_NT)
-	del main.exe test.exe test_joy.exe *.o
-else
-	rm -f main test test_joy *.o
-endif
+	-rm -f main test test_joy joy_repl \
+	       main.exe test.exe test_joy.exe joy_repl.exe *.o
 
-.PHONY: all run_test run_joy clean
-
+.PHONY: all run_test run_joy run_repl run_all clean

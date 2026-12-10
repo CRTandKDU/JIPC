@@ -4,3 +4,5 @@
 
 ** JOY in plain C (co-produced with Qwen 3.7)
 [[https://www.complang.tuwien.ac.at/anton/euroforth/ef01/thomas01a.pdf][JOY is a concatenative, functional programming language.]]
+
+See also: [[https://hypercubed.github.io/joy/joy.html][additional information]].
