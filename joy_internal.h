@@ -7,7 +7,7 @@
 #define JOY_DICT_BUCKETS   127
 #define JOY_MAX_SYMBOLS    1024
 #define JOY_MAX_PRIMITIVES 256
-#define JOY_GC_THRESHOLD   1000
+#define JOY_GC_THRESHOLD   1
 #define JOY_MAX_REC_DEPTH  1000
 
 typedef struct {

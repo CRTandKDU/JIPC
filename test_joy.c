@@ -975,6 +975,111 @@ static void test_stack_shuffles(void) {
     joy_destroy(vm);
 }
 
+static void test_map2(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    joy_list_t *p;
+
+    /* [1 2 3] [10 20 30] [+] map2 → [11 22 33] */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] [10 20 30] [+] map2");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    p = v.data.list;
+    assert(p && p->head.data.i == 11); p = p->tail;
+    assert(p && p->head.data.i == 22); p = p->tail;
+    assert(p && p->head.data.i == 33);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    /* order: L1 is the left operand → L1 - L2 */
+    vm = new_vm();
+    run_ok(vm, "[10 20 30] [1 2 3] [-] map2");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    p = v.data.list;
+    assert(p && p->head.data.i == 9);  p = p->tail;
+    assert(p && p->head.data.i == 18); p = p->tail;
+    assert(p && p->head.data.i == 27);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    /* empty lists → empty list */
+    vm = new_vm();
+    run_ok(vm, "[] [] [+] map2");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list == NULL);
+    joy_destroy(vm);
+
+    /* works on strings too */
+    vm = new_vm();
+    run_ok(vm, "[\"a\" \"b\"] [\"c\" \"d\"] [concatenate] map2");
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    p = v.data.list;
+    assert(p && p->head.type == JOY_STRING && strcmp(p->head.data.s, "ac") == 0);
+    p = p->tail;
+    assert(p && p->head.type == JOY_STRING && strcmp(p->head.data.s, "bd") == 0);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    /* mismatched lengths → error */
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1 2] [1] [+] map2") == JOY_ERR_ARG);
+    joy_destroy(vm);
+    vm = new_vm();
+    assert(joy_execute_string(vm, "[1] [1 2] [+] map2") == JOY_ERR_ARG);
+    joy_destroy(vm);
+}
+
+static void test_stack_primitive(void) {
+    joy_vm_t *vm;
+    joy_value_t v;
+    joy_list_t *p;
+
+    /* 1 2 3 stack → [1 2 3], bottom first */
+    vm = new_vm();
+    run_ok(vm, "1 2 3 stack");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    p = v.data.list;
+    assert(p && p->head.data.i == 1); p = p->tail;
+    assert(p && p->head.data.i == 2); p = p->tail;
+    assert(p && p->head.data.i == 3);
+    assert(p->tail == NULL);
+    joy_destroy(vm);
+
+    /* empty stack → [] */
+    vm = new_vm();
+    run_ok(vm, "stack");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST && v.data.list == NULL);
+    joy_destroy(vm);
+
+    /* stack length == original depth */
+    assert(run_int("1 2 3 4 stack length") == 4);
+
+    /* stack i is the identity for self-quoting data */
+    vm = new_vm();
+    run_ok(vm, "1 2 3 stack i");
+    assert(joy_stack_depth(vm) == 3);
+    assert(peek_int(vm, 0) == 3);
+    assert(peek_int(vm, 1) == 2);
+    assert(peek_int(vm, 2) == 1);
+    joy_destroy(vm);
+
+    /* infra isolation: captures only the temporary frame */
+    vm = new_vm();
+    run_ok(vm, "[1 2 3] [stack length] infra");
+    assert(joy_stack_depth(vm) == 1);
+    assert(joy_stack_peek(vm, 0, &v) == JOY_OK);
+    assert(v.type == JOY_LIST);
+    assert(v.data.list && v.data.list->head.data.i == 3);
+    assert(v.data.list->tail == NULL);
+    joy_destroy(vm);
+}
+
 int main(void) {
     mm = jipc_mm_create_default();
     assert(mm != NULL);
@@ -1014,7 +1119,9 @@ int main(void) {
     RUN_TEST(test_set_at);
     RUN_TEST(test_switchij);
     RUN_TEST(test_stack_shuffles);
-    
+    RUN_TEST(test_map2);
+    RUN_TEST(test_stack_primitive);
+      
     printf("===============================\nAll tests passed!\n");
 
     jipc_mm_destroy(mm);

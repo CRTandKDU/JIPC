@@ -46,13 +46,21 @@ static void print_stack(const joy_vm_t *vm) {
         return;
     }
     printf("Stack: ");
-    for (size_t i = 0; i < depth; i++) {
+    /* for (size_t i = 0; i < depth; i++) { */
+    /*     joy_value_t v; */
+    /*     if (joy_stack_peek(vm, i, &v) == JOY_OK) { */
+    /*         print_value(vm, v); */
+    /*         if (i < depth - 1) printf(" "); */
+    /*     } */
+    /* } */
+    for (size_t i = depth; i > 0; i--) {
         joy_value_t v;
-        if (joy_stack_peek(vm, i, &v) == JOY_OK) {
+        if (joy_stack_peek(vm, i - 1, &v) == JOY_OK) {
             print_value(vm, v);
-            if (i < depth - 1) printf(" ");
+            if (i > 1) printf(" ");
         }
     }
+
     printf("\n");
 }
 

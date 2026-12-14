@@ -1,42 +1,73 @@
 DEFINE small == length 2 < ;
-DEFINE swapdip == [swap] dip;
-DEFINE qsort == [small] [] [uncons dup [[>] partition] dip swap swapdip] [swapdip cons concat] binrec ;
+DEFINE swapd == [swap] dip;
+DEFINE popd  == swap pop ; # [pop] dip ;
 
-# DEFINE small == length 2 < ;
-# DEFINE qsort == [small] [] [uncons [>] split] [[swap] dip cons concat] binrec ;
+DEFINE quicksort == [small] [] [uncons dup [[>] partition] dip swap swapd] [swapd cons concat] binrec ;
 
 # A form of 'dolist'
 # Note: linrec does a sort of dip.
 # [1 2 3] [null] [pop] [uncons puts] [pop] linrec
 
 # A form of quote
-DEFINE quote == [] cons ;
-DEFINE second == rest first ;
-DEFINE skipat == splitat rest concat ;
+DEFINE quote       == [] cons ;
+DEFINE second      == rest first ;
+DEFINE skipat      == splitat rest concat ;
 
-DEFINE min2 == dup2 [>] [swap] [] ifte drop ;
-DEFINE max2 == dup2 [<] [swap] [] ifte drop ;
-DEFINE min  == dup first [min2] fold ;
-DEFINE max  == dup first [max2] fold ;
+DEFINE min2        == dup2 [>] [swap] [] ifte drop ;
+DEFINE max2        == dup2 [<] [swap] [] ifte drop ;
+DEFINE min         == dup first [min2] fold ;
+DEFINE max         == dup first [max2] fold ;
 
 DEFINE minindices2 == dup2 [[second] dip second >] [swap] [] ifte drop ; 
 DEFINE maxindices2 == dup2 [[second] dip second <] [swap] [] ifte drop ;
 
-DEFINE minindices == dup first [minindices2] fold ;
-DEFINE maxindices == dup first [maxindices2] fold ;
+DEFINE minindices  == dup first [minindices2] fold ;
+DEFINE maxindices  == dup first [maxindices2] fold ;
+
+DEFINE range == [0 =] [[]] [1 - dup] [append] linrec popd ;
+
+DEFINE dup3 == [dup2] dip dup [rot rot] dip ;
+DEFINE selsort_step_desc ==
+[dup3 [over] dip at [at] dip <]
+[dup3 switchij [[[drop] dip] dip] dip rot rot]
+[]
+ifte 1 + ;
+DEFINE selsort_step_asc ==
+[dup3 [over] dip at [at] dip >]
+[dup3 switchij [[[drop] dip] dip] dip rot rot]
+[]
+ifte 1 + ;
+DEFINE selsortseq_desc == dup length 1 - 0 1 rot
+dup 1 -
+[
+	[selsort_step_desc] times
+	[1 + dup 1 +] dip over -
+]
+times
+drop drop drop ;
+DEFINE selsortseq_asc == dup length 1 - 0 1 rot
+dup 1 -
+[
+	[selsort_step_asc] times
+	[1 + dup 1 +] dip over -
+]
+times
+drop drop drop ;
 
 # Input: list
 # Output: list of pairs [<pos> <val at pos in list>]
-DEFINE indices == [0]
-[
-  [dup first] dip quote cons
-  [rest] dip
-  dup first 1 + quote
-  swap quote concat
-  swap concat
-]
-fold
-rest ;
+# DEFINE indices == [0]
+# [
+#   [dup first] dip quote cons
+#   [rest] dip
+#   dup first 1 + quote
+#   swap quote concat
+#   swap concat
+# ]
+# fold
+# rest ;
+
+DEFINE indices == dup length range [[quote] dip swons] map2 ;
 
 # Selection sort: recursive functional definitions
 
@@ -60,7 +91,7 @@ rest ;
 # Finally "swap cons" consumes the "min" resulting from R2 to push it
 # into the sorted list.
 
-DEFINE selsort+ == dup indices
+DEFINE selsortasc == dup indices
 [null]
 [[]]
 [
@@ -69,11 +100,11 @@ DEFINE selsort+ == dup indices
   [skipat dup indices] dip
   second
 ]
-[swap cons]
+[swons]
 linrec
-swap drop swap drop ;
+popd popd ;
 
-DEFINE selsort- == dup indices
+DEFINE selsortdesc == dup indices
 [null]
 [[]]
 [
@@ -82,7 +113,7 @@ DEFINE selsort- == dup indices
   [skipat dup indices] dip
   second
 ]
-[swap cons]
+[swons]
 linrec
-swap drop swap drop ;
+popd popd ;
 

@@ -1,5 +1,5 @@
 CC      = gcc
-CFLAGS  = -Wall -Wextra -std=c99 -g -O2
+CFLAGS  = -Wall -Wextra -std=c99 -g -O2 -D JOY_GC_COLLECT_DEBUG
 LDLIBS  =
 
 MM_SRC   = jipc_mm.c
