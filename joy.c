@@ -2261,32 +2261,67 @@ static void prim_ifte(joy_vm_t *vm) {
 }
 
 static void prim_map(joy_vm_t *vm) {
-  joy_value_t q  = joy_pop(vm);
-  joy_value_t lv = joy_pop(vm);
-  if (vm->last_error != JOY_OK) return;
-  if (q.type  != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map expects quotation"); return; }
-  if (lv.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map expects list");      return; }
+    joy_value_t q  = joy_pop(vm);
+    joy_value_t lv = joy_pop(vm);
+    if (vm->last_error != JOY_OK) return;
 
-  size_t f  = joy_root_frame(vm);
-  joy_root_push(vm, q);
-  joy_root_push(vm, lv);
-  joy_list_t *result = NULL;
-  size_t rslot = joy_root_push(vm, joy_make_list(NULL));
-  joy_list_t **tail = &result;
+    if (q.type  != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "map expects quotation");
+        return;
+    }
+    if (lv.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "map expects list");
+        return;
+    }
 
-  for (joy_list_t *p = lv.data.list; p && vm->last_error == JOY_OK; p = p->tail) {
-    joy_push(vm, p->head);
-    joy_exec_list(vm, q.data.list);
-    if (vm->last_error != JOY_OK) break;
-    joy_value_t v = joy_pop(vm);
-    if (vm->last_error != JOY_OK) break;
-    *tail = joy_list_cons(vm, v, NULL);
-    if (!*tail) { joy_error(vm, JOY_ERR_NOMEM, "out of memory"); break; }
-    tail = &(*tail)->tail;
-    joy_root_set(vm, rslot, joy_make_list(result));
-  }
-  if (vm->last_error == JOY_OK) joy_push(vm, joy_make_list(result));
-  joy_root_release(vm, f);
+    size_t f = joy_root_frame(vm);
+    joy_root_push(vm, q);
+    joy_root_push(vm, lv);
+
+    joy_list_t *result = NULL;
+    size_t rslot = joy_root_push(vm, joy_make_list(NULL));
+    size_t vslot = joy_root_push(vm, joy_make_int(0));
+    if (vm->last_error != JOY_OK) {
+        joy_root_release(vm, f);
+        return;
+    }
+
+    joy_list_t **tail = &result;
+
+    for (joy_list_t *p = lv.data.list;
+         p && vm->last_error == JOY_OK;
+         p = p->tail) {
+
+        joy_push(vm, p->head);
+        if (vm->last_error != JOY_OK) break;
+
+        joy_exec_list(vm, q.data.list);
+        if (vm->last_error != JOY_OK) break;
+
+        joy_value_t v = joy_pop(vm);
+        if (vm->last_error != JOY_OK) break;
+
+        /* Root the produced value while allocating the result cell. */
+        joy_root_set(vm, vslot, v);
+
+        joy_list_t *cell = joy_list_cons(vm, v, NULL);
+        if (!cell) {
+            if (vm->last_error == JOY_OK) {
+                joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+            }
+            break;
+        }
+
+        *tail = cell;
+        tail  = &cell->tail;
+        joy_root_set(vm, rslot, joy_make_list(result));
+    }
+
+    if (vm->last_error == JOY_OK) {
+        joy_push(vm, joy_make_list(result));
+    }
+
+    joy_root_release(vm, f);
 }
 
 /* L1 L2 [Q] map2
@@ -2300,32 +2335,61 @@ static void prim_map2(joy_vm_t *vm) {
     joy_value_t l1 = joy_pop(vm);
     if (vm->last_error != JOY_OK) return;
 
-    if (q.type  != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map2 expects quotation"); return; }
-    if (l1.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map2 expects list");      return; }
-    if (l2.type != JOY_LIST) { joy_error(vm, JOY_ERR_TYPE, "map2 expects list");      return; }
+    if (q.type  != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "map2 expects quotation");
+        return;
+    }
+    if (l1.type != JOY_LIST || l2.type != JOY_LIST) {
+        joy_error(vm, JOY_ERR_TYPE, "map2 expects two lists");
+        return;
+    }
 
     size_t f = joy_root_frame(vm);
     joy_root_push(vm, q);
     joy_root_push(vm, l1);
     joy_root_push(vm, l2);
+
     joy_list_t *result = NULL;
     size_t rslot = joy_root_push(vm, joy_make_list(NULL));
+    size_t vslot = joy_root_push(vm, joy_make_int(0));
+    if (vm->last_error != JOY_OK) {
+        joy_root_release(vm, f);
+        return;
+    }
+
     joy_list_t **tail = &result;
 
     joy_list_t *p1 = l1.data.list;
     joy_list_t *p2 = l2.data.list;
-    for (; p1 && p2 && vm->last_error == JOY_OK; p1 = p1->tail, p2 = p2->tail) {
+
+    for (; p1 && p2 && vm->last_error == JOY_OK;
+         p1 = p1->tail, p2 = p2->tail) {
+
         joy_push(vm, p1->head);
         if (vm->last_error != JOY_OK) break;
+
         joy_push(vm, p2->head);
         if (vm->last_error != JOY_OK) break;
+
         joy_exec_list(vm, q.data.list);
         if (vm->last_error != JOY_OK) break;
+
         joy_value_t v = joy_pop(vm);
         if (vm->last_error != JOY_OK) break;
-        *tail = joy_list_cons(vm, v, NULL);
-        if (!*tail) { joy_error(vm, JOY_ERR_NOMEM, "out of memory"); break; }
-        tail = &(*tail)->tail;
+
+        /* Root the produced value while allocating the result cell. */
+        joy_root_set(vm, vslot, v);
+
+        joy_list_t *cell = joy_list_cons(vm, v, NULL);
+        if (!cell) {
+            if (vm->last_error == JOY_OK) {
+                joy_error(vm, JOY_ERR_NOMEM, "out of memory");
+            }
+            break;
+        }
+
+        *tail = cell;
+        tail  = &cell->tail;
         joy_root_set(vm, rslot, joy_make_list(result));
     }
 
@@ -2333,7 +2397,10 @@ static void prim_map2(joy_vm_t *vm) {
         joy_error(vm, JOY_ERR_ARG, "map2: lists must be the same length");
     }
 
-    if (vm->last_error == JOY_OK) joy_push(vm, joy_make_list(result));
+    if (vm->last_error == JOY_OK) {
+        joy_push(vm, joy_make_list(result));
+    }
+
     joy_root_release(vm, f);
 }
 
