@@ -7,7 +7,9 @@
 #define JOY_DICT_BUCKETS   127
 #define JOY_MAX_SYMBOLS    1024
 #define JOY_MAX_PRIMITIVES 256
-#define JOY_GC_THRESHOLD   1
+#ifndef JOY_GC_THRESHOLD
+#define JOY_GC_THRESHOLD   1000
+#endif
 #define JOY_MAX_REC_DEPTH  1000
 
 typedef struct {
@@ -87,6 +89,7 @@ joy_value_t joy_make_prim(joy_prim_fn fn);
 
 joy_list_t *joy_list_cons(joy_vm_t *vm, joy_value_t head, joy_list_t *tail);
 void        joy_push(joy_vm_t *vm, joy_value_t v);
+int         joy_frame_empty(const joy_vm_t *vm);
 joy_value_t joy_pop(joy_vm_t *vm);
 void        joy_error(joy_vm_t *vm, joy_status_t code, const char *msg);
 
